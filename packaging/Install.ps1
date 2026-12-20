@@ -1,0 +1,101 @@
+<#
+Installs pox-vr-tools for all users: the viewer, the SteamVR capture DLL and the OpenXR layer, into
+C:\Program Files\pox-vr-tools. Run through Install.cmd, which asks for administrator rights.
+
+-TestTarget <folder> installs the files into that folder only (no registry, no shortcuts, no admin needed), to check
+the package.
+#>
+param([string]$TestTarget = '')
+# Started without administrator rights (from Install.cmd): ask Windows for them and run again.
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin -and -not $TestTarget) {
+    try { Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$($MyInvocation.MyCommand.Path)`"" }
+    catch { Write-Host 'Install needs administrator rights; Windows asked and the answer was no.' -ForegroundColor Red; Read-Host 'Press Enter to close' | Out-Null }
+    exit
+}
+$ErrorActionPreference = 'Stop'
+$source = Split-Path -Parent $MyInvocation.MyCommand.Path
+$testing = [bool]$TestTarget
+
+function Pause-End { if (-not $testing) { Write-Host ''; Read-Host 'Press Enter to close' | Out-Null } }
+
+try {
+    if (-not $testing) {
+        $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if (-not $admin) { throw 'Run Install.cmd: it needs administrator rights.' }
+        if (-not [Environment]::Is64BitOperatingSystem) { throw 'pox-vr-tools needs 64-bit Windows.' }
+    }
+    $required = 'pox_viewer.exe', 'pox_compositor.dll', 'pox_layer.dll', 'XR_APILAYER_POX_stabilizer.json', 'Uninstall.ps1', 'Collect-Logs.ps1'
+    foreach ($f in $required) { if (-not (Test-Path (Join-Path $source $f))) { throw "The package is incomplete: $f is missing. Extract the whole zip and run Install.cmd again." } }
+    $target = if ($testing) { $TestTarget } else { Join-Path $env:ProgramFiles 'pox-vr-tools' }
+
+    # A running viewer would hold its files; it's safe to close.
+    $viewer = Get-Process pox_viewer -ErrorAction SilentlyContinue
+    if ($viewer -and -not $testing) { Write-Host 'Closing the running viewer...'; $viewer | Stop-Process -Force; Start-Sleep -Milliseconds 500 }
+
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    # Leftovers from an earlier update (files that were in use then) can go now, if nothing holds them any more.
+    Get-ChildItem $target -Recurse -Filter '*.replaced-*' -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+
+    # Copies a file over its installed copy. A DLL in use (SteamVR holds the capture DLL, a running game the layer)
+    # can't be overwritten, but Windows lets it be renamed: the new file goes in beside it and is used from the next start.
+    function Copy-Over($from, $to) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
+        try {
+            Copy-Item -LiteralPath $from -Destination $to -Force
+        } catch {
+            $aside = "$to.replaced-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+            Rename-Item -LiteralPath $to -NewName (Split-Path -Leaf $aside)
+            Copy-Item -LiteralPath $from -Destination $to -Force
+            Write-Host "  $(Split-Path -Leaf $to) was in use; the new copy is used from the next time it starts."
+        }
+        Unblock-File -LiteralPath $to -ErrorAction SilentlyContinue  # no "downloaded from the internet" warnings
+    }
+    Write-Host "Installing into $target"
+    Get-ChildItem $source -Recurse -File | Where-Object { $_.Name -ne 'Install.ps1' } | ForEach-Object {
+        $relative = $_.FullName.Substring($source.Length + 1)
+        Copy-Over $_.FullName (Join-Path $target $relative)
+    }
+    Copy-Over (Join-Path $source 'Install.ps1') (Join-Path $target 'Install.ps1')
+
+    if ($testing) { Write-Host 'Test install done (files only).'; return }
+
+    # The OpenXR layer, for all users, the way other VR tools register theirs.
+    $manifest = Join-Path $target 'XR_APILAYER_POX_stabilizer.json'
+    $key = 'HKLM:\SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit'
+    # Never New-Item -Force on an existing key: it would delete other programs' layer registrations.
+    if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
+    New-ItemProperty -Path $key -Name $manifest -PropertyType DWord -Value 0 -Force | Out-Null
+    Write-Host 'OpenXR layer registered.'
+
+    # Shortcuts in the Start menu and on the desktop, for every user.
+    $shell = New-Object -ComObject WScript.Shell
+    $exe = Join-Path $target 'pox_viewer.exe'
+    foreach ($lnk in (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\pox-vr-tools.lnk'), (Join-Path $env:PUBLIC 'Desktop\pox-vr-tools.lnk')) {
+        $s = $shell.CreateShortcut($lnk)
+        $s.TargetPath = $exe
+        $s.WorkingDirectory = $target
+        $s.Description = 'Stabilized spectator view for VR'
+        $s.Save()
+    }
+    Write-Host 'Shortcuts added (Start menu and desktop).'
+
+    # An entry in Settings > Apps, so it can be removed from there too.
+    $version = if (Test-Path (Join-Path $target 'version.txt')) { (Get-Content (Join-Path $target 'version.txt') -TotalCount 1).Trim() } else { '' }
+    $apps = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\pox-vr-tools'
+    if (-not (Test-Path $apps)) { New-Item -Path $apps | Out-Null }
+    $uninstall = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $target 'Uninstall.ps1')`""
+    $values = @{ DisplayName = 'pox-vr-tools'; DisplayVersion = $version; Publisher = 'pox-vr-tools'; InstallLocation = $target;
+                 DisplayIcon = $exe; UninstallString = $uninstall }
+    foreach ($k in $values.Keys) { New-ItemProperty -Path $apps -Name $k -PropertyType String -Value $values[$k] -Force | Out-Null }
+    foreach ($k in 'NoModify', 'NoRepair') { New-ItemProperty -Path $apps -Name $k -PropertyType DWord -Value 1 -Force | Out-Null }
+
+    Write-Host ''
+    Write-Host "pox-vr-tools $version is installed." -ForegroundColor Green
+    Write-Host 'Start it from the desktop shortcut, then start SteamVR and a game. README.txt has the details.'
+} catch {
+    Write-Host ''
+    Write-Host "Install failed: $($_.Exception.Message)" -ForegroundColor Red
+} finally {
+    Pause-End
+}

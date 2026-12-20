@@ -1,0 +1,63 @@
+pox-vr-tools
+============
+
+A stabilized spectator view of your VR game, in a window on your desktop: smooth like a camera instead of shaking
+with your head, without SteamVR's overlays. Made for streaming or recording (OBS can capture the window).
+
+
+What you need
+-------------
+- Windows 10 or 11, 64-bit.
+- SteamVR. Works with any headset SteamVR runs (Valve Index, Quest through Virtual Desktop, and others).
+- Administrator rights once, to install.
+
+
+Install
+-------
+1. Extract the whole zip somewhere (any folder).
+2. Double-click Install.cmd. Windows asks for administrator rights: say yes.
+   It installs into C:\Program Files\pox-vr-tools and adds a "pox-vr-tools" shortcut to the desktop and Start menu.
+3. Only if you use a Quest through Virtual Desktop: also run "Capture driver (Quest + Virtual Desktop only).cmd".
+   Valve Index and other headsets: skip this, it does nothing for them.
+
+If Windows says "Windows protected your PC" when you run something from the zip: click "More info", then "Run anyway".
+The files aren't signed, which is why it asks.
+
+
+Use
+---
+1. Start pox-vr-tools (desktop shortcut). A window and a small controls panel open.
+2. Start SteamVR and a game, as usual.
+3. The window title says where the picture comes from:
+     "overlay-free capture (game)"        an OpenXR game, captured inside the game
+     "overlay-free capture (compositor)"  any other SteamVR game, captured inside SteamVR
+     "overlay-free capture (driver)"      Quest + Virtual Desktop with the capture driver
+     "waiting for a game"                 nothing captured yet (menus and the SteamVR dashboard aren't captured)
+   On a Valve Index, SteamVR games show "(compositor)". It can take up to 20 seconds after SteamVR starts.
+
+Controls: T shows or hides the controls panel. The presets (Wide, Narrow, Mild, Strong) set how steady the view is;
+"Off" shows your head movement unchanged. In the panel you can pick your dominant eye, use both eyes for a wider view,
+blur-fill the black edges that appear when you turn fast, and set the output size for OBS.
+
+OBS: add a "Window Capture" (or "Game Capture") of the pox-vr-tools window.
+
+
+Games with anti-cheat
+---------------------
+The OpenXR part loads into OpenXR games. For an online game with anti-cheat, leave it out: add the game's exe name
+(for example SomeGame-Win64-Shipping.exe) on its own line to
+  %LOCALAPPDATA%\pox-vr-tools\disabled-games.txt
+(paste that path into Explorer's address bar to get there).
+
+
+Something doesn't work?
+-----------------------
+Double-click Collect-Logs.cmd. It puts a zip of the logs on your desktop (pox-vr-tools' and SteamVR's logs, settings,
+and a short system summary: Windows version, graphics card, SteamVR version; no other files, and nothing is sent).
+Send that zip to whoever gave you this, and say which game and what you saw.
+
+
+Uninstall
+---------
+Double-click Uninstall.cmd (or remove "pox-vr-tools" in Settings > Apps). Close SteamVR and games first.
+Your settings and logs stay in %LOCALAPPDATA%\pox-vr-tools; delete that folder too if you want them gone.

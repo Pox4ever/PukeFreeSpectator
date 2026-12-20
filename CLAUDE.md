@@ -1,0 +1,156 @@
+# PukeFreeSpectator (working name: pox-vr-tools)
+
+A stabilized, overlay-free desktop view of a VR game, like OculusMirror's Image Stabilization but for any SteamVR game.
+It has to be automatic: no per-game setup, overlays hidden. Developed on a Quest 3 through Virtual Desktop and SteamVR.
+
+**Current goal: make it work on a Valve Index.** Start at "Valve Index plan".
+
+## How a frame gets to the viewer
+
+Three sources write to the same shared memory (`src/common/shared.h`, protocol v2). They take turns; the window title
+says which one is sending.
+
+| Title says | Source | Games | Tied to a headset? |
+| --- | --- | --- | --- |
+| `(game)` | `src/layer`, an OpenXR API layer inside the game | OpenXR | No |
+| `(driver)` | `src/capture_driver`, a SteamVR driver add-on hooking driver_oculus's pointers to LibOVR | Any, on Quest + Virtual Desktop | Yes: does nothing on an Index |
+| `(compositor)` | `src/compositor/pox_compositor.cpp`, a DLL the viewer loads into vrcompositor.exe | OpenVR | Only ever measured on Quest + Virtual Desktop |
+
+- The layer goes first; the driver steps aside for it; the DLL steps aside for anyone.
+- The viewer loads the DLL only if the driver isn't hooked in (a named event), and waits until vrcompositor is 20 s old.
+- The viewer (`src/viewer/viewer.cpp`, `warp_renderer.h`) rotates each picture from the pose it was rendered with to a
+  smoothed pose. Picture and pose must belong together: a mismatch of one frame shows as jitter or a jump.
+
+## Build, test, deploy
+
+`build.cmd` builds everything. It works while the viewer or SteamVR runs (it renames locked files aside), but a running
+program keeps its old copy until restarted. Then run the three tests listed in README.md.
+
+What must be refreshed after a change:
+
+- **Viewer:** restart it. `build\pox_viewer.exe` loads the DLL from its own folder, so use the `build` copy while
+  developing, not the installed one in Program Files.
+- **Compositor DLL:** restart SteamVR, then start the viewer.
+- **Layer:** `scripts\install-layer-machine.ps1` as administrator with the game closed, then restart the game. An old
+  installed layer once fought the driver and caused jitter: compare file hashes before debugging.
+- **Driver:** restart SteamVR. `tools\capture_driver.ps1 status|install|remove|off|on`.
+
+`tools\make_package.ps1` builds the installable zip from `build`.
+
+## Logs
+
+In `%LOCALAPPDATA%\pox-vr-tools`: `pox_compositor.log`, `layer.log`, `capture_driver.log`, `viewer.ini`. SteamVR's are in
+`<Steam>\logs` (`vrcompositor.txt`, `vrserver.txt`).
+
+The Claude desktop app can see a private copy of `%LOCALAPPDATA%` and `HKCU`. If a log looks missing or stale, read it by
+its absolute path, and run registration tools (`vrpathreg`, `capture_driver.ps1`) outside the app with
+`Invoke-CimMethod Win32_Process Create`.
+
+## Valve Index plan
+
+### What's known and what isn't
+
+- The layer should work as is: nothing in it depends on the headset. Not tried on an Index.
+- **The compositor DLL is the risk.** Everything it relies on was found with SteamVR 2.18.4 in *driver direct mode*
+  (vrcompositor.txt: "Headset is using driver direct mode"), which is how Virtual Desktop connects. An Index uses
+  SteamVR's normal direct mode, where the compositor draws to the display itself. That may be a different code path with
+  different buffers.
+- SteamVR has updated since 2.18.4, and neither the DLL nor the driver has been run on the newer version. Check it on the
+  Quest first (below), so a SteamVR change and an Index difference don't get mixed up.
+
+What the DLL expects, all in `pox_compositor.cpp`:
+
+1. A 400-byte constant buffer per eye, updated once per frame with `Map(WRITE_DISCARD)` (`kEyeBufferSize`, `HookMap`).
+2. In it: the eye's camera matrix at `0x00` (rotation transposed, position in the last row) and the image index 0-2 at
+   `0x180` (`LooksLikeEyeBuffer`).
+3. Each eye's three images, shared textures of the same size, bound together at pixel shader slots 0-2 right after that
+   eye's buffer (`OnViewsBound`), and named `ColorTextureSet-Process<pid>-Image<n>`.
+
+### First, on the Quest (about 5 minutes)
+
+Tests the DLL on the current SteamVR:
+
+1. `tools\capture_driver.ps1 off`, then restart SteamVR and the viewer.
+2. Start Blade & Sorcery or Half-Life: Alyx and wait 20 s. The title should say `(compositor)`.
+3. `tools\capture_driver.ps1 on`, and restart SteamVR.
+
+If it doesn't, a SteamVR update broke the DLL: fix that first, with the steps under "If the title stays on waiting".
+
+### On the Index PC
+
+1. Build, run the tests, install the layer (administrator), don't install the capture driver.
+2. Note the SteamVR version and the mode from vrcompositor.txt, and the Index's refresh rate (80, 90, 120 or 144 Hz).
+3. **OpenXR game first**: title `(game)`. This checks the viewer itself on that PC.
+4. **OpenVR game** (Alyx): title `(compositor)`. Read `pox_compositor.log`. A good start, in order:
+   - `pox_compositor loaded in pid N; device hooks: 1`
+   - `context search 1: N found`
+   - `eyes identified, separation ~60-70 mm`
+   - `eye 0 now uses images WxH ...` and `eye 1 now uses images ...`
+   - `sharing the game's image: WxH ...`
+5. Have the player judge steadiness, then measure (next section).
+
+### If the title stays on "waiting for a game"
+
+The first missing log line says where it stops:
+
+- **No log file:** the DLL didn't load. Is the viewer's "Capture any game through SteamVR" on? Is SteamVR running as
+  administrator (the viewer then needs it too)?
+- **`context search`: 0 found:** the compositor's context isn't recognized (`FindAndPatchContexts`).
+- **No `eyes identified`:** no 400-byte buffer matched. Create
+  `%LOCALAPPDATA%\pox-vr-tools\pox_compositor_trace.txt` (beside the log), restart SteamVR and look for `REJECT` lines.
+  None at all means the size differs: log the sizes of all `WRITE_DISCARD` buffers written twice per frame, and look for
+  one holding a rotation matrix.
+- **No `eye N now uses images`:** the pictures are bound differently. Put `binds` in that trace file to log every place a
+  game image is bound or copied.
+
+`src/compositor/compositor_probe.cpp` is the original exploration probe (not built by `build.cmd`); it dumps buffers and
+bindings, and `pox_inject.exe <dll>` loads a DLL into the compositor. `tests/fake_openvr_game.cpp` is a real OpenVR app
+with red (left) and blue (right) markers and known poses. Use it to check the pairing without a game.
+
+### If it captures but looks wrong
+
+- **Eyes are canted on the Index** (turned a few degrees outward). Check that the matrix in the buffer is the eye's pose
+  including that turn, not the head's: the two eyes' orientations should differ by the angle in
+  `GetEyeToHeadTransform`. If they don't, compose it in `Publisher::Describe`. Wrong cant shows as the two eyes not
+  meeting at the join, and as a slight swim with one eye.
+- `OrderEyes` picks left and right by position along the first eye's right vector. A few degrees of cant doesn't
+  change that.
+- **FOV:** `GetProjectionRaw` names are swapped: `bottom` is the up tangent, `top` the down one. Already handled.
+- **Rates above 90 Hz, or motion smoothing:** SteamVR may show one game image for several refreshes. Publishing is per new
+  image index, so that should be fine; check with `producers.py`.
+- The lens mask, its blur fill and the vignette removal are measured from the picture, not assumed per headset.
+
+## Measuring instead of guessing
+
+`build\capture_probe.exe out.csv 20` records 20 s of picture motion and poses. **Close the viewer first.** Move only the
+head, no thumbsticks: stick motion isn't in the head pose and looks like a capture fault. Then, in `tools/lab`:
+
+| Script | Tells you | Good |
+| --- | --- | --- |
+| `head_vs_picture.py out.csv` | Does the picture move as the head does? | Correlation about 0.98 or more |
+| `frame_outliers.py out.csv` | Worst mismatched frames | Median < 0.5 px, few over 3 px |
+| `frame_match.py out.csv` | Repeated, skipped or late pictures | Over 95% "right" |
+| `analyze_tiles.py out.csv` | How much shake rotation can remove | 85% or more |
+| `producers.py 10` | Who sends each frame, pose jumps. Works with the viewer open | One source, no jumps |
+
+Always run them with `python -I`. `build_lab.cmd` builds `seam_lab.exe`, which saves live frame pairs and draws the viewer's
+output from them offline: the way to fix the join between the eyes without a headset on.
+
+Earlier mistakes worth not repeating: converting pixels to angles with an evenly divided tangent range invents a 1.2x
+gain; a recording with stick motion made good capture look broken; per-pixel brightness matching between the eyes made a
+light band.
+
+## Known traps
+
+- **RTSS** (RivaTuner) patches DXGI Present in every program and can freeze OBS Game Capture of the viewer.
+  `src/viewer/rtss_guard.h` undoes it.
+- A game may still be drawing when it calls `xrEndFrame` (Into the Radius 2), so the layer publishes one frame late.
+- Windows PowerShell 5.1: `$PSScriptRoot` is empty in parameter defaults.
+- A list of one pair, `@(@('a','b'))`, flattens in PowerShell. Several scripted edits silently did nothing that way.
+
+## Where the history is
+
+- `docs/capture-driver-plan.md`: the driver, how the sources take turns, the jitter and teleport investigations.
+- `docs/oculusmirror-analysis.md`: OculusMirror's algorithm, and how the compositor DLL finds frames ("OpenVR games:
+  capture inside the compositor"). Read that section before changing the DLL.
+- `docs/viewer-wishlist.md`: the viewer's features, the join between the eyes, vignettes, and what was parked.

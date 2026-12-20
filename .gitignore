@@ -1,0 +1,15 @@
+# Build output and packages (build.cmd, tools\make_package.ps1)
+build/
+dist/
+*.obj
+
+# Full checkouts kept locally, not part of the project
+/rea-main/
+/third_party/OpenXR-SDK/
+
+# Recordings from capture_probe and the lab
+*.csv
+*.raw
+*.info
+/tools/lab/frames/
+/tools/lab/out/

@@ -1,0 +1,62 @@
+<#
+Removes pox-vr-tools: the OpenXR layer registration, the capture driver registration (if it was set up), the
+shortcuts, the Settings > Apps entry and C:\Program Files\pox-vr-tools. Settings and logs in
+%LOCALAPPDATA%\pox-vr-tools are kept. Run through Uninstall.cmd (or from Settings > Apps), as administrator.
+#>
+# Started without administrator rights (from Uninstall.cmd): ask Windows for them and run again.
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    try { Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$($MyInvocation.MyCommand.Path)`"" }
+    catch { Write-Host 'Uninstall needs administrator rights; Windows asked and the answer was no.' -ForegroundColor Red; Read-Host 'Press Enter to close' | Out-Null }
+    exit
+}
+$ErrorActionPreference = 'Stop'
+function Pause-End { Write-Host ''; Read-Host 'Press Enter to close' | Out-Null }
+try {
+    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $admin) { throw 'Run Uninstall.cmd: it needs administrator rights.' }
+    $target = Join-Path $env:ProgramFiles 'pox-vr-tools'
+
+    $viewer = Get-Process pox_viewer -ErrorAction SilentlyContinue
+    if ($viewer) { Write-Host 'Closing the running viewer...'; $viewer | Stop-Process -Force; Start-Sleep -Milliseconds 500 }
+
+    # The capture driver, if it was registered with SteamVR (Quest + Virtual Desktop setups).
+    $vrpaths = Join-Path $env:LOCALAPPDATA 'openvr\openvrpaths.vrpath'
+    if (Test-Path $vrpaths) {
+        $paths = Get-Content $vrpaths -Raw | ConvertFrom-Json
+        $vrpathreg = Join-Path (@($paths.runtime)[0]) 'bin\win64\vrpathreg.exe'
+        foreach ($d in @($paths.external_drivers) | Where-Object { $_ -and $_ -match '\\poxcapture\\?$' }) {
+            if (Test-Path $vrpathreg) { & $vrpathreg removedriver $d; Write-Host "Capture driver unregistered: $d" }
+        }
+    }
+
+    $key = 'HKLM:\SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit'
+    if (Test-Path $key) {
+        foreach ($name in (Get-Item $key).Property) {
+            if ($name -like '*XR_APILAYER_POX_stabilizer.json') { Remove-ItemProperty -Path $key -Name $name; Write-Host 'OpenXR layer unregistered.' }
+        }
+    }
+    foreach ($lnk in (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\pox-vr-tools.lnk'), (Join-Path $env:PUBLIC 'Desktop\pox-vr-tools.lnk')) {
+        if (Test-Path $lnk) { Remove-Item $lnk -Force }
+    }
+    $apps = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\pox-vr-tools'
+    if (Test-Path $apps) { Remove-Item $apps -Recurse -Force }
+
+    if (Test-Path $target) {
+        # This script runs from that folder when started from Settings > Apps, so it can't delete itself there; the
+        # folder goes once nothing holds its files (SteamVR holds the capture DLL, a running game the layer).
+        try {
+            Remove-Item -LiteralPath $target -Recurse -Force
+            Write-Host "Removed $target"
+        } catch {
+            Write-Host "Some files in $target are in use (SteamVR or a game is running?). Close them and run Uninstall again to remove the rest." -ForegroundColor Yellow
+        }
+    }
+    Write-Host ''
+    Write-Host 'pox-vr-tools is uninstalled. Your settings and logs stay in %LOCALAPPDATA%\pox-vr-tools; delete that folder too if you like.' -ForegroundColor Green
+} catch {
+    Write-Host ''
+    Write-Host "Uninstall failed: $($_.Exception.Message)" -ForegroundColor Red
+} finally {
+    Pause-End
+}

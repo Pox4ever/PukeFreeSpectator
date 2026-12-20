@@ -1,0 +1,229 @@
+// Join lab. "grab <dir> <count> <ms>": saves live frame pairs at full size with their info, acting as the viewer
+// (right eye main, both eyes). "render <dir> <n> <out.png> [yawDeg] [zoom]": draws the viewer's output for a saved pair
+// with the current WarpRenderer, view turned by yawDeg (moves the join), zoom > 1 narrows the output around the join.
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11_4.h>
+#include <dxgi1_6.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+#include "../../src/viewer/capture_reader.h"
+#include "../../src/viewer/warp_renderer.h"
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
+using Microsoft::WRL::ComPtr;
+
+struct Saved {
+    pox::FrameInfo info;
+    D3D11_TEXTURE2D_DESC desc;
+    DXGI_FORMAT viewFormat;
+    UINT bpp;
+};
+
+static UINT Bpp(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8;
+        default: return 4;
+    }
+}
+
+static bool SaveRaw(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, const std::wstring& path, D3D11_TEXTURE2D_DESC* outDesc) {
+    ComPtr<ID3D11Resource> r;
+    srv->GetResource(&r);
+    ComPtr<ID3D11Texture2D> t;
+    r.As(&t);
+    D3D11_TEXTURE2D_DESC d{};
+    t->GetDesc(&d);
+    *outDesc = d;
+    d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.MiscFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> s;
+    if (FAILED(dev->CreateTexture2D(&d, nullptr, &s))) return false;
+    ctx->CopyResource(s.Get(), t.Get());
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(ctx->Map(s.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+    FILE* f = nullptr;
+    _wfopen_s(&f, path.c_str(), L"wb");
+    const UINT row = d.Width * Bpp(d.Format);
+    for (UINT y = 0; y < d.Height; ++y) fwrite(static_cast<const uint8_t*>(m.pData) + y * m.RowPitch, 1, row, f);
+    fclose(f);
+    ctx->Unmap(s.Get(), 0);
+    return true;
+}
+
+static ComPtr<ID3D11ShaderResourceView> LoadRaw(ID3D11Device* dev, const std::wstring& path, const D3D11_TEXTURE2D_DESC& desc, DXGI_FORMAT view) {
+    std::vector<uint8_t> data(static_cast<size_t>(desc.Width) * desc.Height * Bpp(desc.Format));
+    FILE* f = nullptr;
+    _wfopen_s(&f, path.c_str(), L"rb");
+    if (!f) return nullptr;
+    fread(data.data(), 1, data.size(), f);
+    fclose(f);
+    D3D11_TEXTURE2D_DESC d = desc;
+    d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE; d.MiscFlags = 0; d.CPUAccessFlags = 0; d.MipLevels = 1;
+    const D3D11_SUBRESOURCE_DATA init{data.data(), d.Width * Bpp(d.Format), 0};
+    ComPtr<ID3D11Texture2D> t;
+    if (FAILED(dev->CreateTexture2D(&d, &init, &t))) return nullptr;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = view;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    dev->CreateShaderResourceView(t.Get(), &sd, &srv);
+    return srv;
+}
+
+static bool SavePng(const std::wstring& path, UINT w, UINT h, const uint8_t* rgba, UINT pitch) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) return false;
+    ComPtr<IWICStream> stream;
+    wic->CreateStream(&stream);
+    if (FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) return false;
+    ComPtr<IWICBitmapEncoder> enc;
+    wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc);
+    enc->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+    ComPtr<IWICBitmapFrameEncode> frame;
+    enc->CreateNewFrame(&frame, nullptr);
+    frame->Initialize(nullptr);
+    frame->SetSize(w, h);
+    std::vector<uint8_t> bgra(static_cast<size_t>(pitch) * h);  // PNG wants BGRA
+    for (size_t i = 0; i + 3 < bgra.size(); i += 4) { bgra[i] = rgba[i + 2]; bgra[i + 1] = rgba[i + 1]; bgra[i + 2] = rgba[i]; bgra[i + 3] = 255; }
+    rgba = bgra.data();
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+    frame->SetPixelFormat(&fmt);
+    frame->WritePixels(h, pitch, pitch * h, const_cast<BYTE*>(rgba));
+    frame->Commit();
+    enc->Commit();
+    return true;
+}
+
+static int Grab(const std::wstring& dir, int count, int ms) {
+    pox::SharedMapping map;
+    if (!map.Open()) { puts("no shared memory"); return 1; }
+    pox::SharedHeader* h = map.header();
+    ComPtr<IDXGIFactory4> factory;
+    CreateDXGIFactory2(0, IID_PPV_ARGS(&factory));
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapterByLuid(h->adapterLuid, IID_PPV_ARGS(&adapter)))) { puts("no adapter"); return 1; }
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+    pox::CaptureReader reader;
+    if (!reader.Init(dev.Get(), adapter.Get())) { puts("reader init failed"); return 1; }
+    InterlockedExchange(&h->requestedEye, 1);
+    InterlockedExchange(&h->requestBothEyes, 1);
+    for (int n = 0; n < count; ++n) {
+        pox::CaptureReader::Frame frame{};
+        int got = 0;
+        for (int i = 0; i < 400 && got < 2; ++i) {
+            InterlockedExchange64(&h->viewerTickMs, static_cast<LONG64>(GetTickCount64()));
+            Sleep(5);
+            if (reader.Next(h, &frame) && frame.otherSrv) ++got;
+        }
+        if (got < 2) { puts("no frames"); return 1; }
+        Saved s{};
+        s.info = frame.info;
+        s.viewFormat = static_cast<DXGI_FORMAT>(h->viewDxgiFormat);
+        D3D11_TEXTURE2D_DESC od{};
+        const std::wstring base = dir + L"\\f" + std::to_wstring(n);
+        if (!SaveRaw(dev.Get(), ctx.Get(), frame.srv, base + L"_main.raw", &s.desc) || !SaveRaw(dev.Get(), ctx.Get(), frame.otherSrv, base + L"_other.raw", &od)) return 1;
+        s.bpp = Bpp(s.desc.Format);
+        FILE* f = nullptr;
+        _wfopen_s(&f, (base + L".info").c_str(), L"wb");
+        fwrite(&s, sizeof(s), 1, f);
+        fclose(f);
+        printf("frame %d: %ux%u format %d view %d, main tan %.3f %.3f %.3f %.3f, uv %.3f %.3f\n", n, s.desc.Width, s.desc.Height, s.desc.Format, s.viewFormat,
+               s.info.tanLeft, s.info.tanRight, s.info.tanUp, s.info.tanDown, s.info.uMax, s.info.vMax);
+        for (int k = 0; k < ms / 10; ++k) {
+            InterlockedExchange64(&h->viewerTickMs, static_cast<LONG64>(GetTickCount64()));
+            Sleep(10);
+        }
+    }
+    return 0;
+}
+
+static int Render(const std::wstring& dir, int n, const std::wstring& out, float yawDeg, float zoom, pox::Preset preset) {
+    const std::wstring base = dir + L"\\f" + std::to_wstring(n);
+    Saved s{};
+    FILE* f = nullptr;
+    _wfopen_s(&f, (base + L".info").c_str(), L"rb");
+    if (!f) { puts("no info"); return 1; }
+    fread(&s, sizeof(s), 1, f);
+    fclose(f);
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+    auto mainSrv = LoadRaw(dev.Get(), base + L"_main.raw", s.desc, s.viewFormat);
+    auto otherSrv = LoadRaw(dev.Get(), base + L"_other.raw", s.desc, s.viewFormat);
+    if (!mainSrv || !otherSrv) { puts("load failed"); return 1; }
+
+    const UINT W = 1600, H = 900;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W; td.Height = H; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS; td.SampleDesc.Count = 1;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> target, staging;
+    dev->CreateTexture2D(&td, nullptr, &target);
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    dev->CreateRenderTargetView(target.Get(), &rd, &rtv);
+    td.BindFlags = 0; td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    dev->CreateTexture2D(&td, nullptr, &staging);
+
+    pox::WarpRenderer warp;
+    if (!warp.Init(dev.Get())) { puts("warp init failed"); return 1; }
+    const pox::FrameInfo& info = s.info;
+    const pox::Quat source = pox::Normalize({info.orientation[0], info.orientation[1], info.orientation[2], info.orientation[3]});
+    const float half = yawDeg * 0.5f * pox::kPi / 180.0f;
+    const pox::Quat view = pox::Normalize(pox::Mul(source, pox::Quat{0, std::sin(half), 0, std::cos(half)}));
+    pox::WarpRenderer::Eye main;
+    main.srv = mainSrv.Get();
+    main.fov = {info.tanLeft, info.tanRight, info.tanUp, info.tanDown};
+    main.uMax = info.uMax; main.vMax = info.vMax;
+    pox::WarpRenderer::SecondEye second;
+    const pox::EyeView& o = info.other;
+    const pox::Quat other = pox::Normalize({o.orientation[0], o.orientation[1], o.orientation[2], o.orientation[3]});
+    second.srv = otherSrv.Get();
+    second.fov = {o.tanLeft, o.tanRight, o.tanUp, o.tanDown};
+    second.uMax = o.uMax; second.vMax = o.vMax;
+    second.alignSeam = true;
+    const pox::TanFov covered = pox::PlaceEyes(source, info.position, other, o.position, view, &main, &second);
+    pox::TanFov outFov = pox::ComputeOutputFov(covered, pox::PresetParams(preset).cropDeg, true, static_cast<float>(W) / H);
+    if (zoom > 1) {
+        // Narrow the output around the main eye's join edge (its left edge for the right eye), in the output camera.
+        const float cx = main.fov.left * 0.92f, cy = 0.5f * (outFov.up + outFov.down);
+        const float hw = 0.5f * (outFov.right - outFov.left) / zoom, hh = 0.5f * (outFov.up - outFov.down) / zoom;
+        outFov = {cx - hw, cx + hw, cy + hh, cy - hh};
+    }
+    // POX_LAB_SINGLE=1 draws the main eye alone. 400 frames: the vignette is followed over about a second.
+    const bool single = GetEnvironmentVariableW(L"POX_LAB_SINGLE", nullptr, 0) > 0;
+    for (int i = 0; i < 400; ++i) warp.Render(ctx.Get(), rtv.Get(), W, H, main, outFov, !single, single ? nullptr : &second);
+    float undone = 0, measured = 0, shift = 0;
+    warp.ReadVignette(ctx.Get(), &undone, &measured, &shift);
+    printf("vignette measured %.3f, undone %.3f, join moved in %.3f\n", measured, undone, shift);
+    printf("seam inverse depth %.3f /m (%.2f m)\n", warp.ReadSeamDepth(ctx.Get()), 1.0f / std::max(warp.ReadSeamDepth(ctx.Get()), 1e-3f));
+    ctx->CopyResource(staging.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE m{};
+    ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m);
+    const bool ok = SavePng(out, W, H, static_cast<const uint8_t*>(m.pData), m.RowPitch);
+    ctx->Unmap(staging.Get(), 0);
+    return ok ? 0 : 1;
+}
+
+int wmain(int argc, wchar_t** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc >= 5 && std::wstring(argv[1]) == L"grab") return Grab(argv[2], _wtoi(argv[3]), _wtoi(argv[4]));
+    if (argc >= 5 && std::wstring(argv[1]) == L"render")
+        return Render(argv[2], _wtoi(argv[3]), argv[4], argc > 5 ? static_cast<float>(_wtof(argv[5])) : 0.0f, argc > 6 ? static_cast<float>(_wtof(argv[6])) : 1.0f,
+                      argc > 7 && std::wstring(argv[7]) == L"strong" ? pox::Preset::Strong : pox::Preset::Wide);
+    puts("usage: seam_lab grab <dir> <count> <ms> | render <dir> <n> <out.png> [yawDeg] [zoom] [strong]");
+    return 2;
+}

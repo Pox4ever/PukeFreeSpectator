@@ -1,0 +1,172 @@
+# Viewer wishlist
+
+Requested by the user. All four are built and pass automated tests, but haven't been judged in real use.
+
+## 1. Option to never mirror SteamVR
+
+Built. The SteamVR mirror is off by default, so the window stays black until a game is captured. The panel has an
+option to use it as a fallback, and "Show overlays" still uses it.
+
+## 2. Buttons that OBS doesn't capture
+
+Built. A separate control panel (`T`) holds the presets and options. It's a separate window, and Game Capture only
+copies the viewer's swap chain, so it can't appear there. It's also marked `WDA_EXCLUDEFROMCAPTURE`, so Window and
+Display Capture should skip it, though that hasn't been checked in OBS.
+
+## 3. Named presets
+
+Built. Picking Custom shows the sliders, and "Save as preset" stores them under a chosen name, for example one per
+game. Saved presets are in `%LOCALAPPDATA%\pox-vr-tools\presets.ini`.
+
+Possible follow-up: choose a preset automatically for each game. The capture DLL already knows which process
+submitted the image, so this is possible, but it hasn't been requested.
+
+## 4. Better OBS integration
+
+Built. Use **Game Capture** on `pox_viewer.exe` with OBS's default settings. "Output size" gives OBS a fixed resolution,
+whatever size the window is.
+
+Tested against OBS 32.2.2 with `fake_game` feeding the real viewer: hooked in 6 of 6 starts in either order, stayed live
+for a 60-second run, recovered after a window resize, and delivered 1920x1080 from a 1280x720 window. The user confirmed
+it stays live in a real VR game (2026-11-05).
+
+### Why Game Capture used to freeze
+
+RivaTuner Statistics Server (RTSS, installed with MSI Afterburner) loads `RTSSHooks64.dll` into every program and patches
+DXGI's `Present`, `Present1` and `ResizeBuffers`. OBS patches the same functions. With RTSS's patch in place, OBS either
+delivered one frame and froze with no error, or looped on "capture stopped".
+
+`src/viewer/rtss_guard.h` removes RTSS's patch from the viewer's own process. If RTSS changes how it patches, the guard
+stops matching and the freeze returns. The manual fix then is to set RTSS's "Application detection level" to None for
+`pox_viewer.exe`. Other overlays that patch `Present` could cause the same freeze; only RTSS is handled.
+
+To check whether the hook is live, read the texture named by `CaptureHook_HookInfo<pid>`: an attached hook with no errors
+in OBS's log can still be frozen.
+
+## 5. Fill the black edges
+
+Built, on by default (`B`, or "Blur-fill the black edges" on the panel). When the stabilized view looks past the captured
+picture, for example during a fast head turn, it shows a mirror image of the picture instead of black. The mirror image
+gets blurrier (up to 64 texels) and slightly darker the farther it is from the edge. `test_e2e` checks that the picture
+itself is unchanged, the join has no visible step, and a texture's unused area never shows up in the fill. Not yet
+judged in a real game. It costs a copy of the picture and a mip chain per frame; the GPU cost hasn't been measured.
+
+## 6. Both eyes
+
+Built, on by default. The panel's "Main (dominant) eye" picks the eye the view is seen from (`E` swaps it). "Other eye
+fills the side" (`D`) adds the other eye for what the main eye can't see, and the view widens to cover both. The main
+eye's area is untouched, so the centre has no doubling. The other eye takes over across a band 6% of the main eye's
+width at its edge.
+
+Because the eyes are about 6 cm apart, nearby things don't line up at the join on their own. "Line up the eyes at the
+join" runs a compute shader each frame that tries 64 depths, from infinitely far to 25 cm, and draws the other eye's
+strip as if it were at the depth where both eyes match best along the join. Things at other depths inside the strip can
+show slight doubling. A plain join (a flat wall colour) keeps the last answer.
+
+Per-row depth (2026-11-05): with one depth for the whole join, Blade & Sorcery showed a nearby wheel and pillar twice
+whenever the far sky decided the depth. The join is now searched in 48 rows, each with its own depth. The lens mask's
+black pixels are skipped, and rows with nothing to go by (plain sky) borrow from their neighbours and the join as a whole.
+The cross-fade is half as wide (3% of the main eye), and where the eyes still disagree after lining up, the main eye is
+kept instead of blended, so a leftover misfit shows as a small step rather than a ghost. Checked offline on frames
+grabbed from the game: the doubled pillar edge lines up. The "glare" on that side was partly real: the left eye sees a
+large glowing planet that's outside the right eye's view.
+
+Light band (2026-11-05): the rest of the "glare" was the brightness matching. Measured on game frames, the main eye is
+as bright as the other right up to its edge (median main/other 0.96 to 1.01), so there was nothing to correct, and a
+per-pixel brightening that only goes one way turned the small differences between the eyes' views into a band up to
+25% brighter. Removed. The dark line it had been hiding along the black mask's edge came from bilinear filtering mixing
+in the mask's black; near the join the main eye is now filtered with mask texels left out. Tests: black masks 3% and 9%
+wide leave the join within 0.1 of 255 of the true view. Left as is: with the view lagging about 20° behind the head, the
+far edge of the other eye's own mask can show as a thin black wedge.
+
+Game vignettes (2026-11-06): Into the Radius 2 darkens each eye's picture toward its edges, around the picture's own
+centre, so at the join the eyes differ (right/left 0.29 at the right eye's edge, 1.0 in the middle, 1.15 past it) and
+the other eye's side showed as a lighter bar. Brightening per pixel had caused the B&S light band, so instead:
+
+- **One shape for the whole picture:** brightness exp(-a d^2), d the distance from the picture's centre (1 at the middle
+  of an edge). A compute pass fits a from a 32 x 32 grid of points both eyes see (heavy blur, black mask left out,
+  worst-fitting fifth dropped), followed over about a second, ignored below 0.15 (content alone moves it that much in
+  B&S) and in full from 0.3. Then both eyes are divided by it. Into the Radius 2: 0.487; B&S frames: -0.04 to 0.06,
+  so nothing is undone there.
+- **The very edge:** Into the Radius 2 also darkens the outermost ~6% of the picture steeply (the main eye at half the
+  other's brightness at its edge even with the vignette undone). Rather than brighten that, the join moves inward
+  past it: the main/other brightness in 1%-wide strips from the edge, averaged along the join and over time; the join
+  starts after the outermost strip below 0.9 of the innermost ones, at most 10% in. Into the Radius 2: 5%; B&S: 0 to
+  3%. A wrong reading only moves the join a little; it can't change brightness.
+- **Setting:** "Undo the game's edge darkening" in the panel (on by default) covers both.
+- **Checked:** on the grabbed Into the Radius 2 frame the join now matches the left eye alone within 1 of 255 in every
+  row band (it was a 58 → 46 step). Tests: a synthetic vignette of 0.48 is measured as 0.474 / 0.481 and the join lands
+  within 0.8 of 255 of the true view; with the setting off the same scene is 40 to 58 darker at the join; scenes without
+  a vignette measure 0 and keep the join where it was.
+
+Mask fill (2026-11-06): with both eyes, a fast turn showed the other eye's own black mask as black, because the edge
+fill only covered points outside both pictures and the mask is inside one. Each eye's working copy is now made by a
+small pass that writes alpha = 1 for picture and 0 for exact black (the mask); averaged down the mip chain, colour /
+alpha is the picture with the mask left out. A point in a mask now counts as outside that picture: the other eye takes
+it, or the fill does, from the first blur level where that spot is mostly picture. The edge fill and the join's blurs
+also leave the mask out. Test: the other eye with a 12% mask on its far side, view turned 30°: no black pixels, 89% of
+the true brightness against 90% for the same view without a mask. Checked on grabbed frames: the black wedge in B&S
+at a 20° lag and Into the Radius 2's at 25° are filled.
+
+`test_e2e` checks it against a camera at the main eye with the wider view, using this headset's measured FOVs:
+- far scenery: uncovered area 19.5% with one eye, 0% with both, strip error 0.15 of 255;
+- a wall 1 m away, facing it: depth found 1.00 m, strip error 64.5 without the join search and 0.31 with it;
+- head turned, one eye canted 3 degrees, view lagging: far scenery still 0.15, the wall 61-91 without the search and
+  2.8-4.3 with it, since a turned wall isn't at one distance;
+- both eyes through the real layer in D3D11 and D3D12, including both eyes side by side in one image.
+
+Dark bar at the join: pictures darken toward their edges (lens falloff, or the runtime's mask), and the user saw a
+dark vertical bar there in Blade & Sorcery. Near the join, the main eye is now brightened to match the other eye's
+brightness. Where it's nearly black, the other eye takes over instead. The brightness is compared at two blur levels
+and the milder correction wins: a heavy blur alone is pulled down by a black mask beside pixels that aren't dark,
+which over-brightened them into the light bar the user then saw in I Expect You To Die 2. Tests, next to the join:
+- gradual darkening to 35% over the last 10%: was 17-22 too dark (worst column 35-46), now 0.2 (worst 0.7);
+- a hard black mask on the last 3%: the heavy-blur-only version was up to 28 too bright, now at most 3.3;
+- both together: at most 1.4 off.
+
+Shared memory is now version 2 (`Local\PoxVrTools.Capture.v2`), so a layer from before this change and the new viewer
+don't see each other: the machine-wide layer has to be reinstalled. The compositor DLL publishes both eyes when the
+compositor binds an eye's images, after both eye buffers are written for that pass. It ran in Blade & Sorcery through
+SteamVR and delivered both eyes, but the user hasn't judged the result yet.
+
+## 7. Distance-aware stabilization (parked: measured no gain)
+
+Why: the warp only corrects rotation. Turning the head also moves the eyes, which sit about 10 cm in front of the neck's
+pivot, and leaning moves them more. Nearby things then move more than the rotation explains. How much this matters in
+real games isn't measured yet: an earlier "1.24 times" figure for I Expect You To Die 2 came from an analysis error
+(see `oculusmirror-analysis.md`). The corrected method finds the effect and the right distance in the fake game. Blade
+& Sorcery renders through SteamVR (Unity's OpenVR plugin); the OpenXR instance the layer sees comes from Meta's plugin,
+which never starts a session.
+
+Plan, in order:
+1. **Measure first.** `capture_probe` now records 12 regions; `analyze_tiles.py` predicts each region's motion from the
+   poses, with and without the eye's travel at a range of distances. Validated on the fake game (see the analysis doc).
+   Blade & Sorcery, head only: the eye's travel helps at no distance, and rotation alone removes 87% of the sideways
+   shake. With thumbstick movement, the head pose explains only about 40% of it, which no head-pose method can fix.
+   I Expect You To Die 2 (seated, a desk within reach, 20 s): the eye's travel helps at no distance either. That
+   recording is noisier: only about 6 of 12 regions had enough detail (plain walls, the lens mask), and the vertical
+   motion barely follows the head (correlation 0.19), most likely the player's hands in view. Rotation alone removes
+   about 64% sideways there.
+   **Decision: parked.** Neither game shows a gain from the eye's position, so steps 2-6 aren't worth building now.
+2. **Steady the position, not only the rotation.** The stabilizer also smooths the eye's position, with its own dead
+   zone, and the output camera sits at that smoothed position. A setting picks how strongly, off by default at first.
+3. **Distance from the two eyes.** Generalize the join search into a coarse grid, about 16 x 9 tiles over the main eye,
+   each finding the distance at which both eyes agree, smoothed over time. Tiles with no detail borrow from their
+   neighbours, or fall back to a far distance.
+4. **Warp through that distance.** Each output ray hits the scene at its tile's distance from the smoothed position, and
+   that point is looked up from the real eye. Exact for things at the estimated distance; things at other distances in
+   the same tile keep a smaller error than now.
+5. **Test** against a camera really placed at the smoothed position, in scenes with a near wall, a far background, and
+   both, with the head turning and leaning. Then compare in the games with `capture_probe`.
+6. **Later, optionally:** use the game's own depth where it's available. SteamVR imports a depth texture when a game
+   submits one, and OpenXR has a depth layer extension. That gives exact per-pixel distance but needs hole filling where
+   things hidden in the real view become visible.
+
+Costs and limits: needs both eyes (single-eye capture would keep rotation only). A coarse grid can't separate a hand from
+the wall right behind it within one tile, so edges of near objects may wobble slightly. Moving the output camera shows a
+little of what the eye didn't see, filled by the existing edge fill.
+
+### Optional
+
+**Spout2 output:** the viewer would publish its image as a shared GPU texture for a Spout plugin in OBS, which isn't
+installed here. Only worth adding if Game Capture turns out not to be good enough.
