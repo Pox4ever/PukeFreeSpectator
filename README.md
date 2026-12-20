@@ -1,9 +1,50 @@
 # PukeFreeSpectator
 
 A stabilized spectator view of a VR game in a desktop window: smooth like a camera instead of shaking with the player's
-head, without SteamVR's overlays. For streaming and recording with OBS.
+head, without SteamVR's overlays. For streaming and recording with OBS. Automatic: no per-game setup.
 
-Works today on a Quest 3 through Virtual Desktop and SteamVR. **Valve Index is the next target and hasn't been tried.**
+**Status:** works on a Quest 3 through Virtual Desktop and SteamVR. **Valve Index is the next target and hasn't been
+tried yet.**
+
+<p>
+  <img src="docs/images/panel.png" width="300" alt="The controls panel while a game runs, with that game's own settings">
+  &nbsp;
+  <img src="docs/images/panel-custom.png" width="300" alt="Custom stabilization, started from the Mild preset">
+</p>
+
+*Left: the controls panel while a game runs, using that game's own settings. Right: Custom stabilization, started from
+a preset and adjusted with the sliders.*
+
+## What it does
+
+- **Captures the game's own picture**, before SteamVR adds its overlays, and turns it from the pose it was drawn with to
+  a smoothed one. The view stays steady while the player looks around.
+- **Works with any SteamVR game.** The window title says which way the picture arrives:
+
+  | Title says | Games | How |
+  | --- | --- | --- |
+  | `(game)` | OpenXR | A layer inside the game copies each image as the game hands it over |
+  | `(compositor)` | OpenVR | A DLL inside SteamVR's compositor |
+  | `(driver)` | Any, on Quest + Virtual Desktop | A SteamVR driver add-on |
+
+- **Stabilization presets:** Off, Mild, Wide, Narrow, Strong, or Custom with sliders. Custom can start from any preset.
+  Your own presets can be saved.
+- **Both eyes:** the other eye fills the side for a wider view, lined up at the join, with the game's edge darkening
+  undone.
+- **Settings per game**, kept apart from the general ones, and shareable as text (Copy / Paste). Some games come with
+  ready-made settings in [`profiles`](profiles/README.md).
+- **For OBS:** a fixed output size (720p, 1080p, 1440p), blur-filled black edges when the player turns fast, and a
+  fullscreen mode. It can open and close with SteamVR.
+
+## Use
+
+1. Install (see below) and start PukeFreeSpectator.
+2. Start SteamVR and a game.
+3. In OBS, add a Window Capture of the PukeFreeSpectator window.
+
+Keys in the viewer: `T` controls panel, `0`-`5` presets (Off, Wide, Narrow, Mild, Strong, Custom), `E` main eye, `D`
+both eyes, `X` general or this game's settings, `S` symmetric view, `B` blur-fill, `G` gamma fix, `U` level horizon.
+The full user guide is [packaging/README.txt](packaging/README.txt).
 
 ## Set up a PC to build it
 
@@ -28,7 +69,8 @@ cd PukeFreeSpectator
 .\build\driver_test\test_capture_driver.exe .\build\capture_driver\poxcapture\bin\win64\driver_poxcapture.dll
 ```
 
-Each test ends with "all passed". They need a real graphics card, but no headset and no SteamVR.
+Each test ends with "all passed". They need a real graphics card, but no headset and no SteamVR. After changing the
+controls panel, also run `tests\test_panel.ps1`: it clicks through the panel and saves pictures of it.
 
 ## Install
 
