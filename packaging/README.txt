@@ -27,6 +27,8 @@ The files aren't signed, which is why it asks.
 Use
 ---
 1. Start PukeFreeSpectator (desktop shortcut). A window and a small controls panel open.
+   After that first start it also opens by itself whenever SteamVR starts, and closes when SteamVR does. To stop that,
+   turn off "Open with SteamVR" in the panel (or in SteamVR's settings, under Startup / Shutdown overlay apps).
 2. Start SteamVR and a game, as usual.
 3. The window title says where the picture comes from:
      "overlay-free capture (game)"        an OpenXR game, captured inside the game

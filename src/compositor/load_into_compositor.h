@@ -11,14 +11,14 @@
 
 namespace pox {
 
-inline DWORD FindCompositorProcess() {
+inline DWORD FindProcess(const wchar_t* exe) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
     PROCESSENTRY32W e{sizeof(e)};
     DWORD pid = 0;
     if (Process32FirstW(snap, &e)) {
         do {
-            if (_wcsicmp(e.szExeFile, L"vrcompositor.exe") == 0) {
+            if (_wcsicmp(e.szExeFile, exe) == 0) {
                 pid = e.th32ProcessID;
                 break;
             }
@@ -27,6 +27,7 @@ inline DWORD FindCompositorProcess() {
     CloseHandle(snap);
     return pid;
 }
+inline DWORD FindCompositorProcess() { return FindProcess(L"vrcompositor.exe"); }
 
 // True if a module whose name starts with `prefix` is loaded in the process.
 inline bool HasModule(DWORD pid, const wchar_t* prefix) {

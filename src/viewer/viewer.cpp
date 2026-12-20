@@ -88,6 +88,7 @@ struct Settings : pox::GameLook {
     bool showOverlays = false;
     bool mirrorFallback = false;
     bool compositorCapture = true;
+    bool startWithSteamVR = true;  // SteamVR starts the viewer along with itself
     bool panelVisible = true;
     int outputSize = 0;
     int eye = 0;  // the main (dominant) eye
@@ -110,6 +111,7 @@ Settings LoadSettings() {
     s.showOverlays = read(L"showOverlays", s.showOverlays) != 0;
     s.mirrorFallback = read(L"useMirror", s.mirrorFallback) != 0;
     s.compositorCapture = read(L"compositorCapture", s.compositorCapture) != 0;
+    s.startWithSteamVR = read(L"startWithSteamVR", s.startWithSteamVR) != 0;
     s.panelVisible = read(L"panelVisible", s.panelVisible) != 0;
     s.outputSize = std::clamp(read(L"outputSize", s.outputSize), 0, kOutputSizeCount - 1);
     s.eye = read(L"eye", s.eye) ? 1 : 0;
@@ -123,6 +125,7 @@ pox::IniLines SettingsLines(const Settings& s) {
     add(L"showOverlays", s.showOverlays);
     add(L"useMirror", s.mirrorFallback);
     add(L"compositorCapture", s.compositorCapture);
+    add(L"startWithSteamVR", s.startWithSteamVR);
     add(L"panelVisible", s.panelVisible);
     add(L"outputSize", s.outputSize);
     add(L"eye", s.eye);
@@ -188,7 +191,20 @@ class Viewer {
 public:
     Settings settings = LoadSettings();
 
-    bool Create(HINSTANCE instance) {
+    bool Create(HINSTANCE instance, const wchar_t* commandLine) {
+        launchedBySteamVR_ = wcsstr(commandLine, L"--from-steamvr") != nullptr;
+        // One viewer at a time: SteamVR may start one while the player already has one open. Two would fight over the
+        // shared memory.
+        wchar_t suffix[32] = {};
+        GetEnvironmentVariableW(L"POX_CAPTURE_TEST_SUFFIX", suffix, 32);
+        oneViewer_ = CreateMutexW(nullptr, FALSE, (std::wstring(L"Local\\PoxVrTools.Viewer") + suffix).c_str());
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (HWND other = FindWindowW(L"PoxVrViewer", nullptr)) {
+                if (IsIconic(other)) ShowWindow(other, SW_RESTORE);
+                SetForegroundWindow(other);
+            }
+            return false;
+        }
         rtssGuard_.Init();  // before the main window exists, so OBS can't attach first
         ReloadPresets();
         if (!KnownPreset(settings.presetName)) settings.presetName = L"Strong";  // e.g. a deleted preset
@@ -282,6 +298,39 @@ private:
         return steamvr_.TryConnect() ? steamvr_.SceneProcess() : 0;
     }
 
+    // Stays connected to SteamVR while it runs: that's how the game is known for most sources, and how the viewer is
+    // registered to start along with SteamVR. A viewer SteamVR started closes with it.
+    void KeepSteamVR() {
+        const uint64_t now = GetTickCount64();
+        if (now - lastSteamVRCheckMs_ < 2000) return;
+        lastSteamVRCheckMs_ = now;
+        const bool running = pox::FindProcess(L"vrserver.exe") != 0;
+        if (steamvr_.Connected()) steamvr_.KeepUp();
+        else if (running) steamvr_.TryConnect();
+        sawSteamVR_ = sawSteamVR_ || steamvr_.Connected();
+        if (launchedBySteamVR_ && (steamvr_.TakeQuit() || (sawSteamVR_ && !running))) {
+            DestroyWindow(hwnd_);
+            return;
+        }
+        if (steamvr_.Connected() && registeredOn_ != steamvr_.Connections()) {
+            registeredOn_ = steamvr_.Connections();
+            RegisterWithSteamVR();
+        }
+    }
+
+    // Only the installed copy, which has Uninstall.ps1 beside it: a build being tried out mustn't take its place.
+    void RegisterWithSteamVR() {
+        if (!TestSettingsDir().empty()) return;
+        wchar_t path[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        std::wstring dir = path;
+        dir = dir.substr(0, dir.find_last_of(L"\\/"));
+        const std::wstring manifest = dir + L"\\pukefreespectator.vrmanifest";
+        if (GetFileAttributesW((dir + L"\\Uninstall.ps1").c_str()) == INVALID_FILE_ATTRIBUTES || GetFileAttributesW(manifest.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+        const std::string error = steamvr_.Register(manifest, "pukefreespectator.viewer", settings.startWithSteamVR);
+        if (!error.empty()) SetStatus(L"SteamVR didn't take it: " + std::wstring(error.begin(), error.end()));
+    }
+
     // Notices which game is running, and saves what was changed while its own settings are in use. A game's settings stay
     // until it closes or another one shows up, not just until its picture stops: loading screens can do that.
     void TrackGame() {
@@ -289,6 +338,7 @@ private:
         if (now - lastGameCheckMs_ < 500) return;
         lastGameCheckMs_ = now;
         SaveChanges();
+        KeepSteamVR();
         const DWORD pid = GameProcess();
         if (pid && pid != gamePid_) {
             const std::wstring exe = pox::ProcessExeNameAsWritten(pid);
@@ -464,6 +514,8 @@ private:
         s.canEditCopy = active && settings.presetName != kOffName;
         s.canDelete = active && !active->builtIn;
         if (s.custom) {
+            for (size_t i = 0; i < presets_.size(); ++i)
+                if (presets_[i].name != kOffName) s.startFrom.push_back(static_cast<int>(i));
             for (const SliderDef& d : kSliders) {
                 wchar_t value[24];
                 swprintf_s(value, d.format, settings.custom.*d.field);
@@ -481,6 +533,7 @@ private:
         s.compositor = settings.compositorCapture;
         s.showOverlays = settings.showOverlays;
         s.mirrorFallback = settings.mirrorFallback;
+        s.startWithSteamVR = settings.startWithSteamVR;
         s.fullscreen = fullscreen_;
         for (const OutputSize& o : kOutputSizes) s.outputSizes.push_back({o.name, L""});
         s.outputSize = settings.outputSize;
@@ -557,6 +610,11 @@ private:
             case Cmd::DeletePreset: DeleteCurrentPreset(); return;
             case Cmd::SavePreset: SaveCustomAsPreset(); return;
             case Cmd::BackToDefaults: settings.custom = kCustomDefaults; break;
+            case Cmd::StartFrom:  // Custom takes that preset's values, to adjust from there
+                if (index < 0 || index >= static_cast<int>(presets_.size()) || presets_[index].name == kOffName) return;
+                settings.custom = presets_[index].params;
+                settings.presetName = kCustomName;
+                break;
             case Cmd::Slider: {
                 if (index < 0 || index >= kSliderCount) return;
                 const SliderDef& d = kSliders[index];
@@ -580,6 +638,10 @@ private:
                 break;
             case Cmd::ShowOverlays: settings.showOverlays = on; break;
             case Cmd::MirrorFallback: settings.mirrorFallback = on; break;
+            case Cmd::StartWithSteamVR:
+                settings.startWithSteamVR = on;
+                registeredOn_ = 0;  // tell SteamVR
+                break;
             case Cmd::OutputSize: SetOutputSize(index); break;
             case Cmd::GameSettings: SetGameSettings(on); break;
             case Cmd::CopyGame: CopyGameSettings(); return;
@@ -622,6 +684,10 @@ private:
     // stops later in the run, the DLL is loaded then.
     void LoadCompositorCapture() {
         if (!settings.compositorCapture || settings.showOverlays) return;
+        // A viewer under test must never reach into the player's SteamVR: a test run once loaded its DLL into a live
+        // session (beside the capture driver, which the test viewer can't see under its test names), and the game
+        // stayed unstabilized until SteamVR was restarted.
+        if (pox::UnderTest()) return;
         const uint64_t now = GetTickCount64();
         if (now - lastCompositorCheckMs_ < 2000) return;
         lastCompositorCheckMs_ = now;
@@ -650,7 +716,7 @@ private:
 
     bool EnsureDevice(const LUID& luid) {
         if (device_ && luid.LowPart == luid_.LowPart && luid.HighPart == luid_.HighPart) return true;
-        steamvr_.Shutdown();
+        steamvr_.DropMirror();  // its textures belong to the old device
         rtvSrgb_.Reset();
         rtvRaw_.Reset();
         swapChain_.Reset();
@@ -743,8 +809,8 @@ private:
             if (settings.bothEyes && info.hasOther) otherSrv = frame.otherSrv;
         } else {
             if (!settings.showOverlays && !settings.mirrorFallback) {
-                // Never show SteamVR's own view: drop any connection and clear the picture.
-                steamvr_.Shutdown();
+                // Never show SteamVR's own view: let go of it and clear the picture.
+                steamvr_.DropMirror();
                 SetSource(Source::None);
                 if (!cleared_ && device_ && EnsureTarget()) {
                     const float black[4] = {0, 0, 0, 1};
@@ -790,6 +856,17 @@ private:
         pox::Quat view = source;
         if (stabilizing) view = stabilizer_.Update(source, dt, params, settings.keepUpright);
         else stabilizer_.Reset();
+        // POX_VIEWER_POSE_LOG=<file>: each frame's head pose and the view shown, to check the stabilizing itself.
+        if (!poseLogChecked_) {
+            poseLogChecked_ = true;
+            wchar_t path[MAX_PATH] = {};
+            if (GetEnvironmentVariableW(L"POX_VIEWER_POSE_LOG", path, MAX_PATH) > 0) _wfopen_s(&poseLog_, path, L"w");
+        }
+        if (poseLog_) {
+            fprintf(poseLog_, "%.4f,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.4f\n", nowNs * 1e-9, static_cast<int>(source_), stabilizing ? 1 : 0,
+                    source.x, source.y, source.z, source.w, view.x, view.y, view.z, view.w, dt);
+            fflush(poseLog_);
+        }
 
         const pox::TanFov sourceFov{info.tanLeft, info.tanRight, info.tanUp, info.tanDown};
         const float aspect = static_cast<float>(width_) / static_cast<float>(height_);
@@ -939,6 +1016,11 @@ private:
     pox::GameLook general_, savedLook_;
     pox::IniLines savedSettings_;
     uint64_t lastGameCheckMs_ = 0;
+    HANDLE oneViewer_ = nullptr;
+    bool launchedBySteamVR_ = false;
+    bool sawSteamVR_ = false;
+    int registeredOn_ = 0;  // the SteamVR connection the viewer last registered on
+    uint64_t lastSteamVRCheckMs_ = 0;
     DWORD compositorPid_ = 0;
     uint64_t lastCompositorCheckMs_ = 0;
     bool cleared_ = false;
@@ -961,6 +1043,8 @@ private:
     pox::SteamVrSource steamvr_;
     pox::WarpRenderer renderer_;
     pox::Stabilizer stabilizer_;
+    bool poseLogChecked_ = false;
+    FILE* poseLog_ = nullptr;
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<IDXGISwapChain1> swapChain_;
@@ -972,6 +1056,6 @@ private:
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Viewer viewer;
-    if (!viewer.Create(instance)) return 1;
+    if (!viewer.Create(instance, GetCommandLineW())) return 1;
     return viewer.Run();
 }

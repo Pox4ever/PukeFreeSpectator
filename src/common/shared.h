@@ -82,6 +82,12 @@ inline std::wstring CaptureDriverActiveName() {
     GetEnvironmentVariableW(L"POX_CAPTURE_TEST_SUFFIX", suffix, 32);
     return std::wstring(L"Local\\PoxVrTools.CaptureDriverActive.v2") + suffix;
 }
+// Tests run the viewer and the sources under their own names (POX_CAPTURE_TEST_SUFFIX); such a viewer stays away from
+// the real SteamVR, which may be running a game at the time.
+inline bool UnderTest() {
+    wchar_t suffix[32] = {};
+    return GetEnvironmentVariableW(L"POX_CAPTURE_TEST_SUFFIX", suffix, 32) > 0;
+}
 inline bool CaptureDriverActive() {
     HANDLE e = OpenEventW(SYNCHRONIZE, FALSE, CaptureDriverActiveName().c_str());
     if (!e) return false;

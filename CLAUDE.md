@@ -172,8 +172,23 @@ light band.
 
 - **RTSS** (RivaTuner) patches DXGI Present in every program and can freeze OBS Game Capture of the viewer.
   `src/viewer/rtss_guard.h` undoes it.
-- A game may still be drawing when it calls `xrEndFrame` (Into the Radius 2), so the layer publishes one frame late.
+- **The layer copies each image when the game releases it** (`xrReleaseSwapchainImage`), on the game's own queue,
+  and publishes it with the pose at that frame's `xrEndFrame`. The spec says all drawing into the image is queued by
+  then, and nothing of a later frame can be. Copying at `xrEndFrame` (a game may still be drawing: Into the Radius 2)
+  or a frame later (the earlier fix) depended on the game's timing. In Into the Radius 2, mid-session (once right
+  after the Quest's battery died), the frame-later copy lost the pairing: `frame_match.py` 28% right, `analyze_tiles.py`
+  19% removable, and the viewer followed the head. Restarting SteamVR and the game cleared it. The new way is not yet
+  confirmed live. `layer.log` says once a minute how many frames were copied at release and how many at `xrEndFrame`
+  (the fallback when a frame's views moved). `%LOCALAPPDATA%\PukeFreeSpectator\layer_mode.txt` holding `late` or
+  `now` switches the way while the game runs, to compare. `POX_VIEWER_POSE_LOG=<file>` logs the viewer's head and
+  view per frame, to tell the capture apart from the smoothing.
 - Windows PowerShell 5.1: `$PSScriptRoot` is empty in parameter defaults.
+- Tests used to load the compositor DLL into the player's running SteamVR (their viewer couldn't see the capture driver
+  under test names), which left the game unstabilized until SteamVR restarted. A viewer under test
+  (`POX_CAPTURE_TEST_SUFFIX`) now never touches SteamVR. If stabilization stops mid-session, check
+  `pox_compositor.log` for a `loaded` line nobody expected.
+- The join code is mirror-symmetric (checked with `POX_LAB_MIRROR=1` in seam_lab, 3 of 255 at most). A difference
+  between left and right as main eye comes from the game's pictures, not the code.
 - A list of one pair, `@(@('a','b'))`, flattens in PowerShell. Several scripted edits silently did nothing that way.
 
 ## Where the history is

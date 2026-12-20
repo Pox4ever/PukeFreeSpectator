@@ -12,6 +12,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #pragma warning(push)
 #pragma warning(disable : 4005 4100 4127 4996)
@@ -37,6 +38,7 @@ public:
     // Attaches if SteamVR is running. Safe to call often; retries at most every two seconds.
     bool TryConnect() {
         if (system_) return true;
+        if (pox::UnderTest()) return false;  // never the player's SteamVR from a test
         const uint64_t now = GetTickCount64();
         if (now < nextAttemptMs_) return false;
         nextAttemptMs_ = now + 2000;
@@ -46,11 +48,56 @@ public:
         if (error != vr::VRInitError_None) return false;
         system_ = static_cast<vr::IVRSystem*>(getInterface_(vr::IVRSystem_Version, &error));
         compositor_ = static_cast<vr::IVRCompositor*>(getInterface_(vr::IVRCompositor_Version, &error));
+        applications_ = static_cast<vr::IVRApplications*>(getInterface_(vr::IVRApplications_Version, &error));
         if (!system_ || !compositor_) {
             Shutdown();
             return false;
         }
+        ++connections_;
         return true;
+    }
+
+    // Counts connections, so a caller can do something once per connection.
+    int Connections() const { return connections_; }
+    // SteamVR asked its apps to quit, since the last call.
+    bool TakeQuit() { return std::exchange(quit_, false); }
+    // Answers SteamVR's events while connected, such as its request to quit.
+    void KeepUp() {
+        if (system_) PumpEvents();
+    }
+    // Lets go of the mirror's textures, but stays connected.
+    void DropMirror() {
+        ReleaseMirror();
+        for (Mirror& m : mirrors_) m = {};
+    }
+
+    // Makes this program one of SteamVR's overlay apps, which SteamVR can start along with itself, as the player chooses
+    // in its settings. `manifest` describes it (binary, arguments, name). A copy registered from another folder is
+    // replaced. Returns what went wrong, or nothing.
+    std::string Register(const std::wstring& manifest, const char* appKey, bool autoLaunch) {
+        if (!applications_) return "no IVRApplications";
+        char path[MAX_PATH * 3] = {};
+        WideCharToMultiByte(CP_UTF8, 0, manifest.c_str(), -1, path, sizeof(path), nullptr, nullptr);
+        const std::string mine = path;
+        const size_t slash = mine.find_last_of("\\/") + 1;
+        if (applications_->IsApplicationInstalled(appKey)) {
+            // The manifest sits beside the binary, under the same name.
+            char binary[MAX_PATH * 3] = {};
+            applications_->GetApplicationPropertyString(appKey, vr::VRApplicationProperty_BinaryPath_String, binary, sizeof(binary));
+            std::string folder = binary;
+            folder = folder.substr(0, folder.find_last_of("\\/") + 1);
+            if (_stricmp(folder.c_str(), mine.substr(0, slash).c_str()) != 0)
+                applications_->RemoveApplicationManifest((folder + mine.substr(slash)).c_str());
+        }
+        if (!applications_->IsApplicationInstalled(appKey)) {
+            const vr::EVRApplicationError e = applications_->AddApplicationManifest(path, false);
+            if (e != vr::VRApplicationError_None) return std::string("adding the manifest: ") + applications_->GetApplicationsErrorNameFromEnum(e);
+        }
+        if (applications_->GetApplicationAutoLaunch(appKey) != autoLaunch) {
+            const vr::EVRApplicationError e = applications_->SetApplicationAutoLaunch(appKey, autoLaunch);
+            if (e != vr::VRApplicationError_None) return std::string("setting autolaunch: ") + applications_->GetApplicationsErrorNameFromEnum(e);
+        }
+        return {};
     }
 
     // The game SteamVR is showing, or 0. Call it now and then while connected: it also answers SteamVR's request to quit.
@@ -158,6 +205,7 @@ public:
         if (system_ && shutdown_) shutdown_();
         system_ = nullptr;
         compositor_ = nullptr;
+        applications_ = nullptr;
     }
 
 private:
@@ -197,6 +245,7 @@ private:
             if (event.eventType == vr::VREvent_Quit) {
                 system_->AcknowledgeQuit_Exiting();
                 Shutdown();
+                quit_ = true;
                 nextAttemptMs_ = GetTickCount64() + 10000;  // don't connect again to a SteamVR that's closing
                 return false;
             }
@@ -305,6 +354,9 @@ private:
     GetInterfaceFn getInterface_ = nullptr;
     vr::IVRSystem* system_ = nullptr;
     vr::IVRCompositor* compositor_ = nullptr;
+    vr::IVRApplications* applications_ = nullptr;
+    int connections_ = 0;
+    bool quit_ = false;
     Mirror mirrors_[2];
     ID3D11Device* device_ = nullptr;
     uint32_t lastFrameIndex_ = 0;

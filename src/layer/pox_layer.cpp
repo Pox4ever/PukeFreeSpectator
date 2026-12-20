@@ -160,17 +160,19 @@ struct CopyJob {
     UINT subresource = 0;
     bool uavOnly = false;
     RECT rect{};
+    bool toOther = false;  // the slot's second texture (the other eye) instead of its main one
 };
 
-// Copies swapchain images to shared textures through the game's own graphics API. jobs[0] is the requested eye and
-// goes to that slot's main texture; an optional jobs[1] is the other eye and goes to the slot's second texture.
+// Copies swapchain images to shared textures through the game's own graphics API, each job to the slot's main texture
+// or, with toOther, its second one. `part` tells apart two copies into the same slot that may both be in flight (each
+// eye from its own swapchain, copied as each is released).
 class Backend {
 public:
     virtual ~Backend() = default;
     virtual LUID AdapterLuid() = 0;
     virtual SourceDesc Describe(void* texture) = 0;
     virtual bool CreateTargets(UINT width, UINT height, DXGI_FORMAT format, DWORD pid, int generation, bool withOther) = 0;
-    virtual bool Copy(const CopyJob* jobs, int count, UINT slot, uint64_t fenceValue) = 0;
+    virtual bool Copy(const CopyJob* jobs, int count, UINT slot, uint64_t fenceValue, int part = 0) = 0;
 };
 
 class D3D11Backend final : public Backend {
@@ -230,9 +232,9 @@ public:
         fenceHandle_.reset(h);
         return true;
     }
-    bool Copy(const CopyJob* jobs, int count, UINT slot, uint64_t fenceValue) override {
+    bool Copy(const CopyJob* jobs, int count, UINT slot, uint64_t fenceValue, int) override {
         for (int i = 0; i < count; ++i) {
-            ID3D11Texture2D* target = i == 0 ? targets_[slot].Get() : others_[slot].Get();
+            ID3D11Texture2D* target = jobs[i].toOther ? others_[slot].Get() : targets_[slot].Get();
             if (!target) continue;
             const RECT& r = jobs[i].rect;
             const D3D11_BOX box{static_cast<UINT>(r.left), static_cast<UINT>(r.top), 0, static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), 1};
@@ -265,7 +267,7 @@ public:
     bool Init(ID3D12Device* device, ID3D12CommandQueue* queue) {
         device_ = device;
         queue_ = queue;
-        for (UINT i = 0; i < pox::kSlots; ++i) {
+        for (UINT i = 0; i < kLists; ++i) {
             if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocators_[i]))) ||
                 FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators_[i].Get(), nullptr, IID_PPV_ARGS(&lists_[i]))))
                 return false;
@@ -306,8 +308,8 @@ public:
             handle.reset(h);
             return true;
         };
+        for (UINT i = 0; i < kLists; ++i) slotFence_[i] = 0;
         for (UINT i = 0; i < pox::kSlots; ++i) {
-            slotFence_[i] = 0;
             if (!make(targets_[i], handles_[i], pox::SharedObjectName(pid, generation, pox::SlotName(i).c_str()))) return false;
             others_[i].Reset();
             otherHandles_[i].reset();
@@ -322,10 +324,11 @@ public:
         lastFence_ = 0;
         return true;
     }
-    bool Copy(const CopyJob* jobs, int count, UINT slot, uint64_t fenceValue) override {
-        // Never stall the game. If this slot's copy hasn't finished, skip the frame.
-        if (fence_->GetCompletedValue() < slotFence_[slot]) return false;
-        if (FAILED(allocators_[slot]->Reset()) || FAILED(lists_[slot]->Reset(allocators_[slot].Get(), nullptr))) return false;
+    bool Copy(const CopyJob* jobs, int count, UINT slot, uint64_t fenceValue, int part) override {
+        const UINT l = slot * 2 + (part ? 1 : 0);
+        // Never stall the game. If this list's last copy hasn't finished, skip the frame.
+        if (fence_->GetCompletedValue() < slotFence_[l]) return false;
+        if (FAILED(allocators_[l]->Reset()) || FAILED(lists_[l]->Reset(allocators_[l].Get(), nullptr))) return false;
 
         // Both eyes can be the same subresource (side by side), which may only be transitioned once.
         D3D12_RESOURCE_BARRIER barriers[2]{};
@@ -342,10 +345,10 @@ public:
             barrier.Transition.StateBefore = jobs[i].uavOnly ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET;
             barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
         }
-        lists_[slot]->ResourceBarrier(barrierCount, barriers);
+        lists_[l]->ResourceBarrier(barrierCount, barriers);
 
         for (int i = 0; i < count; ++i) {
-            ID3D12Resource* target = i == 0 ? targets_[slot].Get() : others_[slot].Get();
+            ID3D12Resource* target = jobs[i].toOther ? others_[slot].Get() : targets_[slot].Get();
             if (!target) continue;
             D3D12_TEXTURE_COPY_LOCATION dstLoc{};
             dstLoc.pResource = target;
@@ -356,17 +359,17 @@ public:
             srcLoc.SubresourceIndex = jobs[i].subresource;
             const RECT& r = jobs[i].rect;
             const D3D12_BOX box{static_cast<UINT>(r.left), static_cast<UINT>(r.top), 0, static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), 1};
-            lists_[slot]->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &box);
+            lists_[l]->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &box);
         }
 
         for (UINT b = 0; b < barrierCount; ++b) std::swap(barriers[b].Transition.StateBefore, barriers[b].Transition.StateAfter);
-        lists_[slot]->ResourceBarrier(barrierCount, barriers);
-        if (FAILED(lists_[slot]->Close())) return false;
+        lists_[l]->ResourceBarrier(barrierCount, barriers);
+        if (FAILED(lists_[l]->Close())) return false;
 
-        ID3D12CommandList* lists[] = {lists_[slot].Get()};
+        ID3D12CommandList* lists[] = {lists_[l].Get()};
         queue_->ExecuteCommandLists(1, lists);
         if (FAILED(queue_->Signal(fence_.Get(), fenceValue))) return false;
-        slotFence_[slot] = fenceValue;
+        slotFence_[l] = fenceValue;
         lastFence_ = fenceValue;
         return true;
     }
@@ -382,15 +385,16 @@ private:
     using Handle = std::unique_ptr<void, HandleCloser>;
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12CommandQueue> queue_;
-    ComPtr<ID3D12CommandAllocator> allocators_[pox::kSlots];
-    ComPtr<ID3D12GraphicsCommandList> lists_[pox::kSlots];
+    static constexpr UINT kLists = pox::kSlots * 2;  // per slot, one per eye copied on its own
+    ComPtr<ID3D12CommandAllocator> allocators_[kLists];
+    ComPtr<ID3D12GraphicsCommandList> lists_[kLists];
     ComPtr<ID3D12Resource> targets_[pox::kSlots];
     ComPtr<ID3D12Resource> others_[pox::kSlots];
     ComPtr<ID3D12Fence> fence_;
     Handle handles_[pox::kSlots];
     Handle otherHandles_[pox::kSlots];
     Handle fenceHandle_;
-    uint64_t slotFence_[pox::kSlots] = {};
+    uint64_t slotFence_[kLists] = {};
     uint64_t lastFence_ = 0;
     HANDLE idleEvent_ = nullptr;
 };
@@ -446,7 +450,36 @@ struct State {
     int64_t viewFormat = 0;
     int generation = 0;
     uint64_t fenceValue = 0;
-    PendingFrame pending;  // the frame before the current one, copied at the next xrEndFrame
+    PendingFrame pending;  // the frame before the current one, copied at the next xrEndFrame (the "late" way)
+
+    // Copying as the game releases an image (the "release" way): where the last frame's views were in their swapchains,
+    // so a released image can be copied before the frame that shows it ends; and what has been copied for the next frame.
+    std::mutex captureMutex;  // the copies, the fence value and these, between the release and xrEndFrame threads
+    struct LastView {
+        XrSwapchain swapchain = XR_NULL_HANDLE;
+        XrRect2Di rect{};
+        uint32_t arrayIndex = 0;
+    };
+    LastView lastViews[2];
+    uint32_t lastViewCount = 0;
+    struct Staged {
+        bool valid = false;
+        int generation = 0;
+        int64_t seq = 0;
+        UINT slot = 0;
+        int mainEye = 0;
+        bool both = false;
+        uint64_t fence = 0;
+        bool done[2] = {};
+        XrSwapchain swapchain[2] = {};
+        int image[2] = {-1, -1};
+        XrRect2Di rect[2]{};
+    } staged;
+    enum class Mode { Release, Late, Now } mode = Mode::Release, fileMode = Mode::Release;
+    uint64_t modeCheckedMs = 0;
+    // How frames were copied since the last report, logged once a minute: if most are copied at xrEndFrame in the
+    // "release" way, the game's frames don't match what that way expects.
+    uint64_t atRelease = 0, atEnd = 0, reportMs = 0;
 };
 State g;
 
@@ -465,7 +498,95 @@ void LogSkip(SkipReason reason, const char* fmt, Args... args) {
     Log(fmt, args...);
 }
 
-void Publish(const PendingFrame& f);
+void Publish(const PendingFrame& f, bool useStaged);
+
+// How frames are copied. "release" (the default) copies each image as the game releases it, which is when the runtime
+// takes it too: everything the game drew into it is already queued, and nothing of the next frame can be. Copying a
+// frame later instead ("late", the earlier way) read whatever the image held by then; in one game that paired the
+// picture with the wrong pose for most frames after the headset had been asleep, so the viewer followed the head.
+// "now" copies at xrEndFrame. A file layer_mode.txt in the data folder holding one of these words picks another way
+// while the game runs, to compare; it's read every two seconds.
+void ReadMode() {
+    const uint64_t now = GetTickCount64();
+    if (now - g.modeCheckedMs >= 2000) {
+        g.modeCheckedMs = now;
+        g.fileMode = State::Mode::Release;
+        const std::wstring dir = LocalDataDir();
+        if (!dir.empty() && !pox::UnderTest()) {  // a test is never steered by the player's file
+            std::ifstream file(dir + L"\\layer_mode.txt");
+            std::string word;
+            if (file >> word) {
+                if (word == "late") g.fileMode = State::Mode::Late;
+                else if (word == "now") g.fileMode = State::Mode::Now;
+            }
+        }
+    }
+    wchar_t atOnce[4] = {};
+    const State::Mode mode = GetEnvironmentVariableW(L"POX_LAYER_PUBLISH_AT_ONCE", atOnce, 4) > 0 ? State::Mode::Now : g.fileMode;
+    if (mode != g.mode) {
+        Log("copying frames: %s", mode == State::Mode::Release ? "as each image is released" : mode == State::Mode::Late ? "a frame late" : "at xrEndFrame");
+        g.mode = mode;
+        g.pending.valid = false;
+        g.staged.valid = false;
+    }
+}
+
+// The game released an image of a swapchain. If the last frame showed a view from that swapchain, copy that view's
+// part now into the slot the next frame will be published in. Runs with g.captureMutex held.
+void StageReleased(XrSwapchain swapchain, void* image, int index, bool uavOnly) {
+    if (!g.enabled || g.broken || !g.mappingOpen || !g.backend || g.mode != State::Mode::Release || g.lastViewCount == 0) return;
+    if (g.targetWidth == 0 || g.generation == 0) return;  // the first frames are copied at xrEndFrame, which makes the targets
+    pox::SharedHeader* header = g.mapping.header();
+    const uint64_t tick = static_cast<uint64_t>(header->viewerTickMs);
+    if (tick == 0 || GetTickCount64() - tick > pox::kViewerTimeoutMs) return;
+    if (!pox::HeaderIsMine(header, GetCurrentProcessId(), g.generation)) return;
+    const int mainEye = static_cast<int>(std::min<uint32_t>(static_cast<uint32_t>(header->requestedEye), g.lastViewCount - 1));
+    const bool both = header->requestBothEyes != 0 && g.lastViewCount >= 2 && g.targetsHaveOther;
+
+    CopyJob jobs[2];
+    int count = 0, part = 0;
+    const SourceDesc desc = g.backend->Describe(image);
+    for (int k = 0; k < (both ? 2 : 1); ++k) {
+        const State::LastView& v = g.lastViews[k == 0 ? mainEye : mainEye ^ 1];
+        if (v.swapchain != swapchain) continue;
+        if (v.rect.extent.width <= 0 || v.rect.extent.height <= 0 || static_cast<UINT>(v.rect.extent.width) > g.targetWidth ||
+            static_cast<UINT>(v.rect.extent.height) > g.targetHeight)
+            return;  // the frame's own copy at xrEndFrame resizes the targets
+        CopyJob& j = jobs[count++];
+        j.src = image;
+        j.uavOnly = uavOnly;
+        j.subresource = v.arrayIndex * desc.mipLevels;
+        j.rect = {v.rect.offset.x, v.rect.offset.y, v.rect.offset.x + v.rect.extent.width, v.rect.offset.y + v.rect.extent.height};
+        j.toOther = k == 1;
+        if (count == 1) part = k;
+    }
+    if (count == 0) return;
+
+    State::Staged& s = g.staged;
+    if (!s.valid || s.generation != g.generation || s.seq <= header->latestSeq || s.mainEye != mainEye || s.both != both) {
+        int64_t seq = header->latestSeq + 1;
+        if (static_cast<LONG>(seq % pox::kSlots) + 1 == header->viewerReadingSlot) ++seq;  // never write what the viewer is reading
+        s = {};
+        s.valid = true;
+        s.generation = g.generation;
+        s.seq = seq;
+        s.slot = static_cast<UINT>(seq % pox::kSlots);
+        s.mainEye = mainEye;
+        s.both = both;
+    }
+    const uint64_t fenceValue = g.fenceValue + 1;
+    if (!g.backend->Copy(jobs, count, s.slot, fenceValue, part)) return;
+    g.fenceValue = fenceValue;
+    s.fence = fenceValue;
+    for (int i = 0; i < count; ++i) {
+        const int k = jobs[i].toOther ? 1 : 0;
+        const State::LastView& v = g.lastViews[k == 0 ? mainEye : mainEye ^ 1];
+        s.done[k] = true;
+        s.swapchain[k] = swapchain;
+        s.image[k] = index;
+        s.rect[k] = v.rect;
+    }
+}
 
 // Called at each xrEndFrame, before the frame goes to the runtime. Copies the frame before this one: a game can still
 // be drawing the current frame's image on the GPU when it calls xrEndFrame (Into the Radius 2 did, now and then; the
@@ -474,6 +595,8 @@ void Publish(const PendingFrame& f);
 // copies the current frame instead (the tests use it to check a frame right after submitting it).
 void CaptureFrame(const XrFrameEndInfo* info) {
     if (!g.enabled || g.broken || !g.mappingOpen) return;
+    std::lock_guard<std::mutex> capture(g.captureMutex);
+    ReadMode();
     pox::SharedHeader* header = g.mapping.header();
     const uint64_t tick = static_cast<uint64_t>(header->viewerTickMs);
     if (tick == 0 || GetTickCount64() - tick > pox::kViewerTimeoutMs) {  // no viewer: no cost
@@ -511,18 +634,32 @@ void CaptureFrame(const XrFrameEndInfo* info) {
             now.views[i].released = it != g.swapchains.end() ? it->second.lastReleased : -1;
         }
     }
-    wchar_t atOnce[4] = {};
-    if (GetEnvironmentVariableW(L"POX_LAYER_PUBLISH_AT_ONCE", atOnce, 4) > 0) {
+    if (g.mode == State::Mode::Release) {
+        // The images were copied as they were released, unless this frame's views moved or something changed; then
+        // this frame is copied now, as before.
         g.pending.valid = false;
-        Publish(now);
+        Publish(now, true);
+        g.staged.valid = false;
+        g.lastViewCount = now.viewCount;
+        for (uint32_t i = 0; i < now.viewCount; ++i) {
+            const XrCompositionLayerProjectionView& v = now.views[i].view;
+            g.lastViews[i] = {v.subImage.swapchain, v.subImage.imageRect, v.subImage.imageArrayIndex};
+        }
         return;
     }
-    if (g.pending.valid) Publish(g.pending);
+    g.lastViewCount = 0;
+    if (g.mode == State::Mode::Now) {
+        g.pending.valid = false;
+        Publish(now, false);
+        return;
+    }
+    if (g.pending.valid) Publish(g.pending, false);
     g.pending = now;
 }
 
-// Copies one frame's chosen eye (and the other, if asked) to the viewer and publishes it.
-void Publish(const PendingFrame& f) {
+// Copies one frame's chosen eye (and the other, if asked) to the viewer and publishes it. With useStaged, the copies
+// made as its images were released are used if they are this frame's.
+void Publish(const PendingFrame& f, bool useStaged) {
     pox::SharedHeader* header = g.mapping.header();
     const uint32_t eye = std::min<uint32_t>(static_cast<uint32_t>(header->requestedEye), f.viewCount - 1);
 
@@ -598,13 +735,44 @@ void Publish(const PendingFrame& f) {
     if (!pox::HeaderIsMine(header, GetCurrentProcessId(), g.generation))
         pox::ClaimHeader(header, GetCurrentProcessId(), g.backend->AdapterLuid(), g.targetWidth, g.targetHeight, static_cast<uint32_t>(g.viewFormat), g.generation);
 
-    int64_t seq = header->latestSeq + 1;
-    if (static_cast<LONG>(seq % pox::kSlots) + 1 == header->viewerReadingSlot) ++seq;  // never write what the viewer is reading
-    const UINT slot = static_cast<UINT>(seq % pox::kSlots);
-    const uint64_t fenceValue = g.fenceValue + 1;
-    const CopyJob jobs[2] = {main.job, other.job};
-    if (!g.backend->Copy(jobs, both ? 2 : 1, slot, fenceValue)) return;
-    g.fenceValue = fenceValue;
+    // The copies made at release belong to this frame if each eye's image is the one its swapchain last released and
+    // its part of it is where the last frame's was.
+    const State::Staged& s = g.staged;
+    bool staged = useStaged && s.valid && s.generation == g.generation && s.seq > header->latestSeq && s.mainEye == static_cast<int>(eye) &&
+                  s.both == both && static_cast<LONG>(s.slot) + 1 != header->viewerReadingSlot;
+    for (int k = 0; staged && k < (both ? 2 : 1); ++k) {
+        const PendingView& pv = f.views[k == 0 ? eye : eye ^ 1];
+        const XrRect2Di& r = pv.view.subImage.imageRect;
+        staged = s.done[k] && s.swapchain[k] == pv.view.subImage.swapchain && s.image[k] == pv.released && s.rect[k].offset.x == r.offset.x &&
+                 s.rect[k].offset.y == r.offset.y && s.rect[k].extent.width == r.extent.width && s.rect[k].extent.height == r.extent.height;
+    }
+    int64_t seq = 0;
+    UINT slot = 0;
+    uint64_t fenceValue = 0;
+    if (useStaged) ++(staged ? g.atRelease : g.atEnd);
+    const uint64_t nowMs = GetTickCount64();
+    if (g.reportMs == 0) g.reportMs = nowMs;
+    if (nowMs - g.reportMs >= 60000) {
+        if (g.atRelease + g.atEnd > 0) Log("last minute: %llu frames copied as released, %llu at xrEndFrame", g.atRelease, g.atEnd);
+        g.atRelease = g.atEnd = 0;
+        g.reportMs = nowMs;
+    }
+    if (staged) {
+        seq = s.seq;
+        slot = s.slot;
+        fenceValue = s.fence;
+    } else {
+        seq = header->latestSeq + 1;
+        // Past a slot that a copy made at release went to: it may still be in flight, and its list busy.
+        if (s.valid && s.generation == g.generation && s.seq >= seq) seq = s.seq + 1;
+        if (static_cast<LONG>(seq % pox::kSlots) + 1 == header->viewerReadingSlot) ++seq;  // never write what the viewer is reading
+        slot = static_cast<UINT>(seq % pox::kSlots);
+        fenceValue = g.fenceValue + 1;
+        other.job.toOther = true;
+        const CopyJob jobs[2] = {main.job, other.job};
+        if (!g.backend->Copy(jobs, both ? 2 : 1, slot, fenceValue)) return;
+        g.fenceValue = fenceValue;
+    }
 
     auto describe = [](const Source& s, pox::EyeView* v) {
         const XrCompositionLayerProjectionView& view = *s.view;
@@ -666,6 +834,11 @@ XRAPI_ATTR XrResult XRAPI_CALL HookCreateSession(XrInstance instance, const XrSe
         g.backend = std::move(backend);
         g.session = *session;
         g.pending.valid = false;
+        {
+            std::lock_guard<std::mutex> capture(g.captureMutex);
+            g.staged.valid = false;
+            g.lastViewCount = 0;
+        }
         g.broken = false;
         g.targetWidth = g.targetHeight = 0;
         g.targetsHaveOther = false;
@@ -710,6 +883,11 @@ XRAPI_ATTR XrResult XRAPI_CALL HookCreateSwapchain(XrSession session, const XrSw
 
 XRAPI_ATTR XrResult XRAPI_CALL HookDestroySwapchain(XrSwapchain swapchain) {
     {
+        std::lock_guard<std::mutex> capture(g.captureMutex);
+        g.lastViewCount = 0;  // a new swapchain may get the same handle
+        g.staged.valid = false;
+    }
+    {
         std::lock_guard<std::mutex> lock(g.mutex);
         g.swapchains.erase(swapchain);
     }
@@ -745,11 +923,27 @@ XRAPI_ATTR XrResult XRAPI_CALL HookAcquireSwapchainImage(XrSwapchain swapchain, 
 XRAPI_ATTR XrResult XRAPI_CALL HookReleaseSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageReleaseInfo* info) {
     const XrResult result = g.next.releaseSwapchainImage(swapchain, info);
     if (XR_SUCCEEDED(result)) {
-        std::lock_guard<std::mutex> lock(g.mutex);
-        auto it = g.swapchains.find(swapchain);
-        if (it != g.swapchains.end() && !it->second.acquired.empty()) {
-            it->second.lastReleased = static_cast<int>(it->second.acquired.front());
-            it->second.acquired.pop_front();
+        void* image = nullptr;
+        int index = -1;
+        bool uavOnly = false;
+        {
+            std::lock_guard<std::mutex> lock(g.mutex);
+            auto it = g.swapchains.find(swapchain);
+            if (it != g.swapchains.end() && !it->second.acquired.empty()) {
+                index = static_cast<int>(it->second.acquired.front());
+                it->second.lastReleased = index;
+                it->second.acquired.pop_front();
+                if (it->second.isColor && index < static_cast<int>(it->second.images.size())) image = it->second.images[index];
+                uavOnly = it->second.uavOnly;
+            }
+        }
+        if (image) {
+            try {
+                std::lock_guard<std::mutex> capture(g.captureMutex);
+                StageReleased(swapchain, image, index, uavOnly);
+            } catch (...) {
+                MarkBroken("exception copying a released image");
+            }
         }
     }
     return result;

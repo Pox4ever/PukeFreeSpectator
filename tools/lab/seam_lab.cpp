@@ -58,13 +58,23 @@ static bool SaveRaw(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11ShaderRes
     return true;
 }
 
-static ComPtr<ID3D11ShaderResourceView> LoadRaw(ID3D11Device* dev, const std::wstring& path, const D3D11_TEXTURE2D_DESC& desc, DXGI_FORMAT view) {
+static ComPtr<ID3D11ShaderResourceView> LoadRaw(ID3D11Device* dev, const std::wstring& path, const D3D11_TEXTURE2D_DESC& desc, DXGI_FORMAT view, bool flip = false) {
     std::vector<uint8_t> data(static_cast<size_t>(desc.Width) * desc.Height * Bpp(desc.Format));
     FILE* f = nullptr;
     _wfopen_s(&f, path.c_str(), L"rb");
     if (!f) return nullptr;
     fread(data.data(), 1, data.size(), f);
     fclose(f);
+    if (flip) {  // left to right
+        const size_t bpp = Bpp(desc.Format), row = static_cast<size_t>(desc.Width) * bpp;
+        std::vector<uint8_t> px(bpp);
+        for (size_t y = 0; y < desc.Height; ++y)
+            for (size_t a = 0, b = desc.Width - 1; a < b; ++a, --b) {
+                uint8_t* pa = &data[y * row + a * bpp];
+                uint8_t* pb = &data[y * row + b * bpp];
+                memcpy(px.data(), pa, bpp); memcpy(pa, pb, bpp); memcpy(pb, px.data(), bpp);
+            }
+    }
     D3D11_TEXTURE2D_DESC d = desc;
     d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE; d.MiscFlags = 0; d.CPUAccessFlags = 0; d.MipLevels = 1;
     const D3D11_SUBRESOURCE_DATA init{data.data(), d.Width * Bpp(d.Format), 0};
@@ -117,7 +127,7 @@ static int Grab(const std::wstring& dir, int count, int ms) {
     D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
     pox::CaptureReader reader;
     if (!reader.Init(dev.Get(), adapter.Get())) { puts("reader init failed"); return 1; }
-    InterlockedExchange(&h->requestedEye, 1);
+    // The main eye is whichever the viewer asks for (right if no viewer has run), so both choices can be grabbed.
     InterlockedExchange(&h->requestBothEyes, 1);
     for (int n = 0; n < count; ++n) {
         pox::CaptureReader::Frame frame{};
@@ -160,8 +170,28 @@ static int Render(const std::wstring& dir, int n, const std::wstring& out, float
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
-    auto mainSrv = LoadRaw(dev.Get(), base + L"_main.raw", s.desc, s.viewFormat);
-    auto otherSrv = LoadRaw(dev.Get(), base + L"_other.raw", s.desc, s.viewFormat);
+    // POX_LAB_SWAP=1 makes the other eye the main one, to compare both choices on the same frame.
+    const bool swap = GetEnvironmentVariableW(L"POX_LAB_SWAP", nullptr, 0) > 0;
+    if (swap) {
+        pox::EyeView mainView{};
+        static_assert(sizeof(pox::EyeView) <= sizeof(pox::FrameInfo), "");
+        memcpy(&mainView, &s.info, sizeof(mainView));
+        memcpy(&s.info, &s.info.other, sizeof(mainView));
+        s.info.other = mainView;
+    }
+    // POX_LAB_MIRROR=1 mirrors the whole frame left to right: the main eye becomes the other side's eye of a mirrored
+    // world. If the viewer treats both sides alike, the output is exactly the mirror of the unmirrored one.
+    const bool mirror = GetEnvironmentVariableW(L"POX_LAB_MIRROR", nullptr, 0) > 0;
+    if (mirror) {
+        auto flipView = [](float* o, float* pos, float* tanL, float* tanR) {
+            o[1] = -o[1]; o[2] = -o[2]; pos[0] = -pos[0];
+            const float l = *tanL; *tanL = -*tanR; *tanR = -l;
+        };
+        flipView(s.info.orientation, s.info.position, &s.info.tanLeft, &s.info.tanRight);
+        flipView(s.info.other.orientation, s.info.other.position, &s.info.other.tanLeft, &s.info.other.tanRight);
+    }
+    auto mainSrv = LoadRaw(dev.Get(), base + (swap ? L"_other.raw" : L"_main.raw"), s.desc, s.viewFormat, mirror);
+    auto otherSrv = LoadRaw(dev.Get(), base + (swap ? L"_main.raw" : L"_other.raw"), s.desc, s.viewFormat, mirror);
     if (!mainSrv || !otherSrv) { puts("load failed"); return 1; }
 
     const UINT W = 1600, H = 900;
@@ -199,7 +229,8 @@ static int Render(const std::wstring& dir, int n, const std::wstring& out, float
     pox::TanFov outFov = pox::ComputeOutputFov(covered, pox::PresetParams(preset).cropDeg, true, static_cast<float>(W) / H);
     if (zoom > 1) {
         // Narrow the output around the main eye's join edge (its left edge for the right eye), in the output camera.
-        const float cx = main.fov.left * 0.92f, cy = 0.5f * (outFov.up + outFov.down);
+        const bool joinOnLeft = std::fabs(main.fov.left) < std::fabs(main.fov.right);  // the main eye's inner side
+        const float cx = (joinOnLeft ? main.fov.left : main.fov.right) * 0.92f, cy = 0.5f * (outFov.up + outFov.down);
         const float hw = 0.5f * (outFov.right - outFov.left) / zoom, hh = 0.5f * (outFov.up - outFov.down) / zoom;
         outFov = {cx - hw, cx + hw, cy + hh, cy - hh};
     }

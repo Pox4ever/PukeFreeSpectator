@@ -1,0 +1,16 @@
+{
+	"source": "builtin",
+	"applications": [{
+		"app_key": "pukefreespectator.viewer",
+		"launch_type": "binary",
+		"binary_path_windows": "pox_viewer.exe",
+		"arguments": "--from-steamvr",
+		"is_dashboard_overlay": true,
+		"strings": {
+			"en_us": {
+				"name": "PukeFreeSpectator",
+				"description": "A steady, overlay-free view of your VR game in a desktop window, for streaming and recording."
+			}
+		}
+	}]
+}

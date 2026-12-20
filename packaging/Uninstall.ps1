@@ -28,6 +28,14 @@ try {
         foreach ($d in @($paths.external_drivers) | Where-Object { $_ -and $_ -match '\\poxcapture\\?$' }) {
             if (Test-Path $vrpathreg) { & $vrpathreg removedriver $d; Write-Host "Capture driver unregistered: $d" }
         }
+        # The viewer registers itself as a SteamVR app, to start along with SteamVR. Only its line goes.
+        $appconfig = Join-Path "$(@($paths.config)[0])" 'appconfig.json'
+        if ((Test-Path $appconfig) -and (Get-Content $appconfig -Raw) -match 'pukefreespectator\.vrmanifest') {
+            $apps = Get-Content $appconfig -Raw | ConvertFrom-Json
+            $apps.manifest_paths = @(@($apps.manifest_paths) | Where-Object { $_ -notlike '*pukefreespectator.vrmanifest' })
+            $apps | ConvertTo-Json -Depth 10 | Set-Content $appconfig -Encoding UTF8
+            Write-Host 'Removed from SteamVR''s apps.'
+        }
     }
 
     $key = 'HKLM:\SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit'

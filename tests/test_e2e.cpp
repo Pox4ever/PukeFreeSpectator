@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <thread>
+#include <functional>
 #include <vector>
 
 #include "../src/common/data_dir.h"
@@ -108,12 +109,12 @@ static bool WaitFrame(pox::CaptureReader& reader, pox::SharedHeader* h, pox::Cap
     return reader.Next(h, frame);
 }
 
-// By default the layer publishes each frame one xrEndFrame later, when the game has surely finished drawing it (a game
-// can still be drawing when it calls xrEndFrame; Into the Radius 2 sometimes was, and the copy then held the image's
-// previous contents under the new pose). Each published frame must be the previous frame whole: its image, pose and
-// display time together.
-static void TestDelayedPublish(fake::Layer& l, pox::SharedMapping& map, IDXGIAdapter* adapter) {
-    puts("-- frames published one xrEndFrame later, image and pose together");
+// By default the layer copies each image as the game releases it, and publishes it with the pose at that frame's
+// xrEndFrame. A game may already be drawing its next frame before it ends this one (Unreal's threads do): an image
+// copied any later can hold the next frame's picture under this frame's pose, and the viewer then follows the head.
+// Each published frame must be its own frame whole: image, pose and display time together.
+static void TestReleaseCopy(fake::Layer& l, pox::SharedMapping& map, IDXGIAdapter* adapter) {
+    puts("-- images copied as released, published with their own frame's pose");
     SetEnvironmentVariableW(L"POX_LAYER_PUBLISH_AT_ONCE", nullptr);
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -124,7 +125,7 @@ static void TestDelayedPublish(fake::Layer& l, pox::SharedMapping& map, IDXGIAda
     d.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
     d.SampleDesc.Count = 1;
     d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    // Two swapchain images in turn: red, then green.
+    // Two swapchain images in turn: red, then green; the game may redraw one blue.
     ComPtr<ID3D11Texture2D> images[2];
     const float colours[2][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}};
     for (int i = 0; i < 2; ++i) {
@@ -181,35 +182,72 @@ static void TestDelayedPublish(fake::Layer& l, pox::SharedMapping& map, IDXGIAda
         return true;
     };
 
-    Heartbeat(h, 0);
-    const LONG64 seq0 = h->latestSeq;
-    XrPosef poses[2];
-    posesFor(10, poses);
-    CHECK(XR_SUCCEEDED(submit.Frame(poses, rects, arrays, 1000)));  // A: red image, 10 degrees
-    CHECK(h->latestSeq == seq0);                                     // held back
-    Heartbeat(h, 0);
-    posesFor(20, poses);
-    CHECK(XR_SUCCEEDED(submit.Frame(poses, rects, arrays, 2000)));  // B: green image, 20 degrees; A goes out
-    uint8_t green = 0;
-    float yaw = 0;
-    int64_t time = 0;
-    CHECK(h->latestSeq == seq0 + 1);
-    CHECK(read(&green, &yaw, &time));
-    printf("   after B: published %s, %.1f deg, time %lld (frame A is red, 10 deg, 1000)\n", green > 128 ? "green" : "red", yaw, static_cast<long long>(time));
-    CHECK(green < 128 && std::fabs(yaw - 10) < 0.01f && time == 1000);
-    Heartbeat(h, 0);
-    posesFor(30, poses);
-    CHECK(XR_SUCCEEDED(submit.Frame(poses, rects, arrays, 3000)));  // C; B goes out
-    CHECK(read(&green, &yaw, &time));
-    printf("   after C: published %s, %.1f deg, time %lld (frame B is green, 20 deg, 2000)\n", green > 128 ? "green" : "red", yaw, static_cast<long long>(time));
-    CHECK(green > 128 && std::fabs(yaw - 20) < 0.01f && time == 2000);
+    // One frame by hand: acquire, (draw,) release, and with `before`, something done between release and xrEndFrame.
+    const auto frame = [&](float degrees, XrTime time, const std::function<void()>& before) {
+        uint32_t index = 0;
+        l.acquire(swapchain, nullptr, &index);
+        l.release(swapchain, nullptr);
+        if (before) before();
+        XrCompositionLayerProjectionView views[2]{};
+        for (int i = 0; i < 2; ++i) {
+            views[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+            views[i].pose = MakePose(pox::FromAxisAngle(0, 1, 0, pox::Radians(degrees)));
+            views[i].fov = {-0.7854f, 0.7854f, 0.7854f, -0.7854f};
+            views[i].subImage.swapchain = swapchain;
+            views[i].subImage.imageRect = full;
+        }
+        XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        projection.viewCount = 2;
+        projection.views = views;
+        const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<XrCompositionLayerBaseHeader*>(&projection)};
+        XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
+        end.displayTime = time;
+        end.layerCount = 1;
+        end.layers = layers;
+        return l.endFrame(fake::kSession, &end);
+    };
+    const auto colourOf = [](const std::vector<Rgba>& px) { return px.empty() ? '?' : px[0].b > 128 ? 'b' : px[0].g > 128 ? 'g' : 'r'; };
+    const auto check = [&](const char* name, char wantColour, float wantYaw, int64_t wantTime) {
+        pox::CaptureReader::Frame f{};
+        const bool got = reader.Next(h, &f);
+        const char c = got ? colourOf(ReadBack(device.Get(), ctx.Get(), f.texture)) : '-';
+        const float yaw = got ? 2.0f * std::asin(f.info.orientation[1]) * 180.0f / pox::kPi : 0;
+        printf("   after %s: published %c, %.1f deg, time %lld (want %c, %.0f, %lld)\n", name, c, yaw, got ? static_cast<long long>(f.info.displayTimeNs) : -1LL,
+               wantColour, wantYaw, static_cast<long long>(wantTime));
+        CHECK(got && c == wantColour && std::fabs(yaw - wantYaw) < 0.01f && f.info.displayTimeNs == wantTime);
+    };
+    ComPtr<ID3D11RenderTargetView> rtv0;
+    D3D11_RENDER_TARGET_VIEW_DESC rv{};
+    rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    CHECK(SUCCEEDED(device->CreateRenderTargetView(images[0].Get(), &rv, &rtv0)));
 
-    // A frame held back while the viewer went away is dropped, not published later.
-    InterlockedExchange64(&h->viewerTickMs, 0);
-    CHECK(XR_SUCCEEDED(submit.Frame(poses, rects, arrays, 4000)));
     Heartbeat(h, 0);
+    CHECK(XR_SUCCEEDED(frame(10, 1000, nullptr)));  // A: red image, 10 degrees; copied at its xrEndFrame (the first frame)
+    check("A", 'r', 10, 1000);
+    Heartbeat(h, 0);
+    CHECK(XR_SUCCEEDED(frame(20, 2000, nullptr)));  // B: green, 20 degrees; copied as released
+    check("B", 'g', 20, 2000);
+    Heartbeat(h, 0);
+    // C: red image released, then before ending C the game acquires the other image for D... and here, to stand for
+    // drawing the next frame early, the image C showed is redrawn blue after its release. A copy made at release has red.
+    CHECK(XR_SUCCEEDED(frame(30, 3000, [&] {
+        const float blue[4] = {0, 0, 1, 1};
+        ctx->ClearRenderTargetView(rtv0.Get(), blue);
+        ctx->Flush();
+    })));
+    check("C", 'r', 30, 3000);
+    Heartbeat(h, 0);
+    CHECK(XR_SUCCEEDED(frame(40, 4000, nullptr)));  // D: green again
+    check("D", 'g', 40, 4000);
+    Heartbeat(h, 0);
+    CHECK(XR_SUCCEEDED(frame(50, 5000, nullptr)));  // E: the blue image
+    check("E", 'b', 50, 5000);
+
+    // Without a viewer nothing is copied or published.
+    InterlockedExchange64(&h->viewerTickMs, 0);
     const LONG64 seq1 = h->latestSeq;
-    CHECK(XR_SUCCEEDED(submit.Frame(poses, rects, arrays, 5000)));
+    CHECK(XR_SUCCEEDED(frame(60, 6000, nullptr)));
     CHECK(h->latestSeq == seq1);
     SetEnvironmentVariableW(L"POX_LAYER_PUBLISH_AT_ONCE", L"1");
 }
@@ -1469,7 +1507,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     // Stay out of the shared memory a running game and viewer are using.
     SetEnvironmentVariableW(L"POX_CAPTURE_TEST_SUFFIX", (L".test" + std::to_wstring(GetCurrentProcessId())).c_str());
-    // Most tests check a frame right after submitting it; TestDelayedPublish checks the default, a frame later.
+    // Most tests check a frame right after submitting it; TestReleaseCopy checks the default, copying as images are released.
     SetEnvironmentVariableW(L"POX_LAYER_PUBLISH_AT_ONCE", L"1");
     fake::Layer layer;
     if (!fake::LoadLayer(argv[1], &layer)) {
@@ -1516,8 +1554,13 @@ int wmain(int argc, wchar_t** argv) {
     printf("adapter: %ls\n", desc.Description);
 
     TestD3D11(layer, map, adapter.Get());
-    TestDelayedPublish(layer, map, adapter.Get());
+    TestReleaseCopy(layer, map, adapter.Get());
     TestD3D12(layer, map, adapter.Get());
+    // Again the default way, each image copied as the game releases it: one per frame, both eyes side by side included.
+    SetEnvironmentVariableW(L"POX_LAYER_PUBLISH_AT_ONCE", nullptr);
+    puts("-- (D3D12 again, copied as released)");
+    TestD3D12(layer, map, adapter.Get());
+    SetEnvironmentVariableW(L"POX_LAYER_PUBLISH_AT_ONCE", L"1");
     TestStabilizedWarp(layer, map, adapter.Get());
     TestWarpGeometryAtLargeTilt(adapter.Get());
     TestEdgeFill(adapter.Get());

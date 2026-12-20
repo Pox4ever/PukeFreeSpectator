@@ -21,6 +21,7 @@ cl %CFLAGS% "%ROOT%src\viewer\viewer.cpp" /Fe"%OUT%\pox_viewer_new.exe" /link /S
 del /q "%OUT%\pox_viewer_old*.exe" >nul 2>nul
 if exist "%OUT%\pox_viewer.exe" ren "%OUT%\pox_viewer.exe" "pox_viewer_old%RANDOM%.exe"
 copy /y "%OUT%\pox_viewer_new.exe" "%OUT%\pox_viewer.exe" >nul || exit /b 1
+copy /y "%ROOT%src\viewer\pukefreespectator.vrmanifest" "%OUT%\" >nul
 if not exist "%OUT%\profiles" mkdir "%OUT%\profiles"
 del /q "%OUT%\profiles\*.ini" >nul 2>nul
 copy /y "%ROOT%profiles\*.ini" "%OUT%\profiles\" >nul || exit /b 1

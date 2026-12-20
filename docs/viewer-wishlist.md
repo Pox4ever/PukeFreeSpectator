@@ -138,6 +138,14 @@ don't see each other: the machine-wide layer has to be reinstalled. The composit
 compositor binds an eye's images, after both eye buffers are written for that pass. It ran in Blade & Sorcery through
 SteamVR and delivered both eyes, but the user hasn't judged the result yet.
 
+Depth per tile at the join (2026-12-20, parked): to stop near things at the sides from jumping, each row was split into
+6 columns, each searched alone. It passed the tests and looked better on frames grabbed from Into the Radius 2, but
+live the user found it worse than one depth per row: branches broke apart at the join. The work is in
+`docs/parked/join-tiles.patch` (apply with `git apply`), with its own notes in the wishlist part of the patch. Two
+findings in it hold for the per-row join too, untried there: the depth is along the main eye's axis but used along the
+output view's (10-25% off at the sides when the view lags 12 degrees), and a dark branch against the sky can be handed
+over to the other eye as if it were the picture darkening toward its edge, leaving its outlines.
+
 ## 7. Distance-aware stabilization (parked: measured no gain)
 
 Why: the warp only corrects rotation. Turning the head also moves the eyes, which sit about 10 cm in front of the neck's

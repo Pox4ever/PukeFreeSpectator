@@ -1,4 +1,4 @@
-<#
+﻿<#
 Clicks and keys through the controls panel of a real viewer, checks what it saved, and photographs each state into -Dir
 to look over. Uses its own settings folder and shared memory, so your settings and a running game aren't touched; viewer
 windows do flash up for about a minute. Run build.cmd first.
@@ -27,7 +27,7 @@ public static class U {
 "@
 [U]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 $env:POX_VIEWER_TEST_DIR = $Settings; $env:POX_CAPTURE_TEST_SUFFIX = '.paneltest'; $env:POX_VIEWER_TEST_CAPTURABLE_PANEL = '1'
-$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame') { $cmd[$n] = $i; $i++ }
+$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom') { $cmd[$n] = $i; $i++ }
 $script:fail = 0
 $checkProfiles = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'test_profiles.ps1'
 function Win($class) { $h = [IntPtr]::Zero; while (($h = [U]::FindWindowExW([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) { $q = 0; [U]::GetWindowThreadProcessId($h, [ref]$q) | Out-Null; if ($q -eq $script:p.Id) { return $h } } }
@@ -39,7 +39,7 @@ function Key($k) { [U]::PostMessageW($script:panel, 0x100, [IntPtr]$k, 0) | Out-
 function Shot($name) { Start-Sleep -Milliseconds 450; $r = New-Object U+R; [U]::GetWindowRect($script:panel, [ref]$r) | Out-Null; $b = New-Object Drawing.Bitmap ($r.r - $r.l), ($r.b - $r.t); $g = [Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc(); [U]::PrintWindow($script:panel, $dc, 2) | Out-Null; $g.ReleaseHdc($dc); $b.Save("$Dir\$name.png", 'Png'); "  $name $($b.Width)x$($b.Height)" }
 function Ini($k) { $m = Select-String -Path "$Settings\viewer.ini" -Pattern "^$k=(.*)$"; if ($m) { $m.Matches[0].Groups[1].Value } }
 function Check($what, $ok) { if (-not $ok) { "FAIL $what"; $script:fail++ } }
-$names = @{ BothEyes='bothEyes'; AlignSeam='alignSeam'; UndoVignette='undoVignette'; Upright='keepUpright'; Symmetric='symmetric'; Gamma='gammaFix'; FillEdges='fillEdges'; Compositor='compositorCapture'; ShowOverlays='showOverlays'; MirrorFallback='useMirror' }
+$names = @{ BothEyes='bothEyes'; AlignSeam='alignSeam'; UndoVignette='undoVignette'; Upright='keepUpright'; Symmetric='symmetric'; Gamma='gammaFix'; FillEdges='fillEdges'; Compositor='compositorCapture'; ShowOverlays='showOverlays'; MirrorFallback='useMirror'; StartWithSteamVR='startWithSteamVR' }
 
 Remove-Item "$Settings\*" -Recurse -Force -ErrorAction SilentlyContinue
 "-- every switch, one by one"
@@ -66,10 +66,13 @@ Stop-It
 Check "saved preset selected: $(Ini presetName)" ((Ini 'presetName') -like 'Su*ve'); Check "dead zone is $(Ini customDeadZone)" ((Ini 'customDeadZone') -eq '1500')
 Start-It; Check 'delete offered' (Click 'DeletePreset'); Stop-It
 Check "back on Strong after delete: $(Ini presetName)" ((Ini 'presetName') -eq 'Strong')
+"-- Custom: start from Mild"
+Start-It; Click 'Preset' 5 | Out-Null; Check 'start from Mild offered' (Click 'StartFrom' 1); Shot 'startfrom'; Stop-It
+Check "Custom kept: $(Ini presetName)" ((Ini 'presetName') -eq 'Custom'); Check "Mild's values: dead zone $(Ini customDeadZone), outside $(Ini customOutside), crop $(Ini customCrop)" ((Ini 'customDeadZone') -eq '300' -and (Ini 'customOutside') -eq '5000' -and (Ini 'customCrop') -eq '600')
 "-- keyboard only: shortcut, Tab, Space, slider arrows"
 Start-It
 Key 0x35; [U]::PostMessageW($script:panel, 0x7, 0, 0) | Out-Null
-for ($k = 0; $k -lt 9; $k++) { Key 0x09 }   # Fullscreen, six presets, two sliders
+for ($k = 0; $k -lt 13; $k++) { Key 0x09 }   # Fullscreen, six presets, four to start from, two sliders
 Key 0x27; Key 0x27; Shot 'keyboard'
 $edit = [U]::FindWindowExW($script:panel, [IntPtr]::Zero, 'Edit', [NullString]::Value); $e = New-Object U+R; $o = New-Object U+R
 [U]::GetWindowRect($edit, [ref]$e) | Out-Null; [U]::GetWindowRect($script:panel, [ref]$o) | Out-Null

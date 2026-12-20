@@ -16,6 +16,7 @@ $files = [ordered]@{
     'files\pox_viewer.exe'                                         = Join-Path $build 'pox_viewer.exe'
     'files\pox_compositor.dll'                                     = Join-Path $build 'pox_compositor.dll'
     'files\pox_layer.dll'                                          = Join-Path $build 'pox_layer.dll'
+    'files\pukefreespectator.vrmanifest'                           = Join-Path $build 'pukefreespectator.vrmanifest'
     'files\XR_APILAYER_POX_stabilizer.json'                        = Join-Path $build 'XR_APILAYER_POX_stabilizer.json'
     'files\capture_driver\poxcapture\driver.vrdrivermanifest'      = Join-Path $build 'capture_driver\poxcapture\driver.vrdrivermanifest'
     'files\capture_driver\poxcapture\bin\win64\driver_poxcapture.dll' = Join-Path $build 'capture_driver\poxcapture\bin\win64\driver_poxcapture.dll'

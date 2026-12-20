@@ -33,7 +33,7 @@ namespace pox {
 enum class PanelCmd {
     None, Preset, EditCopy, DeletePreset, Eye, BothEyes, AlignSeam, UndoVignette, Upright, Symmetric, Gamma, FillEdges,
     Compositor, ShowOverlays, MirrorFallback, OutputSize, Fullscreen, Slider, BackToDefaults, SavePreset, Closed,
-    GameSettings, CopyGame, PasteGame,
+    GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom,
 };
 
 struct PanelState {
@@ -58,10 +58,11 @@ struct PanelState {
     std::wstring presetHint;
     bool canEditCopy = false, canDelete = false, custom = false;
     std::vector<SliderState> sliders;  // shown while `custom`
+    std::vector<int> startFrom;        // presets (indexes into `presets`) whose values Custom can start from
     int eye = 0;
     bool bothEyes = false, alignSeam = false, undoVignette = false;
     bool upright = false, symmetric = false, gamma = false, fillEdges = false;
-    bool compositor = false, showOverlays = false, mirrorFallback = false, fullscreen = false;
+    bool compositor = false, showOverlays = false, mirrorFallback = false, fullscreen = false, startWithSteamVR = false;
     std::vector<Choice> outputSizes;
     int outputSize = 0;
     bool operator==(const PanelState&) const = default;
@@ -281,6 +282,19 @@ private:
         y += 26;
         if (state_.custom) {
             y += 6;
+            if (!state_.startFrom.empty()) {  // copy a preset's values into the sliders, then adjust them
+                items_.push_back({Kind::Text, {in, y, inRight, y + 18}, PanelCmd::None, 0, L"Start from a preset, then adjust"});
+                y += 22;
+                const int columns = 4;
+                const float gap = 6, w = (inRight - in - gap * (columns - 1)) / columns;
+                const int count = static_cast<int>(state_.startFrom.size());
+                for (int k = 0; k < count; ++k) {
+                    const int i = state_.startFrom[k];
+                    const float x0 = in + (k % columns) * (w + gap), top = y + (k / columns) * (26 + gap);
+                    items_.push_back({Kind::Button, {x0, top, x0 + w, top + 26}, PanelCmd::StartFrom, i, state_.presets[i].name});
+                }
+                y += (count + columns - 1) / columns * (26 + gap) - gap + 10;
+            }
             for (int i = 0; i < static_cast<int>(state_.sliders.size()); ++i) {
                 items_.push_back({Kind::Slider, {in, y, inRight, y + 46}, PanelCmd::Slider, i, state_.sliders[i].name});
                 y += 50;
@@ -319,6 +333,7 @@ private:
         toggle(L"Capture any game through SteamVR", L"C", PanelCmd::Compositor, state_.compositor);
         toggle(L"Show overlays (SteamVR's mirror)", L"V", PanelCmd::ShowOverlays, state_.showOverlays);
         toggle(L"Use the mirror if nothing else works", L"M", PanelCmd::MirrorFallback, state_.mirrorFallback);
+        toggle(L"Open with SteamVR", L"", PanelCmd::StartWithSteamVR, state_.startWithSteamVR);
         close(4);
         content_ = y;
 

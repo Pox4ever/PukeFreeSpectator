@@ -1,0 +1,647 @@
+diff --git a/docs/viewer-wishlist.md b/docs/viewer-wishlist.md
+index 6473364..406966b 100644
+--- a/docs/viewer-wishlist.md
++++ b/docs/viewer-wishlist.md
+@@ -117,6 +117,37 @@ of every side, now only applies on the side of the join. Until a spot at the pic
+ there still counts as mask. Test (`TestBlackShadows`): black shadow pixels replaced went from 100% to 0.0%, and the lens
+ mask is still filled. Confirmed live on the same stairs.
+ 
++Depth per tile (2026-12-20): the user saw near things at the sides jump ("teleporting") where the eyes meet, and
++preferred a slight wobble to that. One depth per row still let a pillar right at the join lose to the sky a little
++further in. Now each row is split into 6 columns across a band of the main eye at its edge (79-97% of its width), 288
++tiles, each searched alone over a window two rows tall and two columns wide, smoothed about two rows up and down but
++hardly across, and over about four frames (was seven). The outermost columns decide what crosses the join. Past them,
++in the strip only the other eye sees, nothing can be measured: the depth goes on along the slope of the three
++outermost columns if they lie on a line (a wall at an angle) and all three see detail now, for up to an eighth of the
++picture's width, and stays flat if not (a near thing's edge).
++The same work found an old mismatch: the tiles hold inverse depth along the main eye's axis, but the drawing used it as
++if along the output view's axis. With the view lagging 12 degrees behind the head that is 10-25% off at the sides.
++Tests, around the join (12 px inside to 24 past, of 255): a post 1 m away right at the join, far scenery around it,
++39-41 per row, 5 per tile; turned, 4 and 32 per row, 3 and 17 per tile (the 17 is far scenery just past the post's
++edge, seen by neither eye's overlap). A wall at an angle: 3.9 and 5.0 per row, 0.9 and 3.4 now.
++On six frames grabbed from Into the Radius 2 (trees against the sky), the first try was worse than per row: in plain
++sky a tile this small still measures a clarity of 0.005-0.008 from noise, and one tile just over the bar read a
++branch 25 m away as 35 cm and carried its empty neighbours with it. Now the bar is 0.012 (detail measured 0.017 and
++up) and a tile's weight counts from the bar up. After that, five of the six frames lost the ghost outlines at branch
++tips that per row showed, and the sixth came out about the same. A tile keeping its depth unless a new one fits
++clearly better was tried, and dropped: it froze the first frame's answers.
++Live in Into the Radius 2 the user then saw a line on the ground at the join and ghosted branches. Two causes:
++- The ground there is dark and finely textured, so at the compared blur its tiles scored as plainly as sky noise
++  (0.003-0.008, and 0.3-0.65 of a typical misfit: the same ranges as sky). The whole lower half of the join measured
++  nothing and borrowed 17 m from the trees. Now each row is also searched as a whole, as before tiles, and smoothed as
++  before; a tile only moves away from its row's depth where it sees strong detail of its own (the tile prior is the
++  row's depth, weight 0.01). So the worst case is the old per-row join, and the ground lines up again.
++- Ghosted branches were older than the tiles: near the join, a spot where the main eye is much darker than the other is
++  handed over to the other eye (meant for a picture darkening toward its edge). A dark branch against a misaligned
++  sky counted as that, and was replaced by sky, leaving its outlines. With coverage it's now judged at blur level 4,
++  where a thin branch doesn't show and a wide darkening does. On the grabbed frames the outlines are gone; a few
++  leaf-sized specks remain, and a bush in front of the sky at a hill's crest still steps at the join.
++
+ `test_e2e` checks it against a camera at the main eye with the wider view, using this headset's measured FOVs:
+ - far scenery: uncovered area 19.5% with one eye, 0% with both, strip error 0.15 of 255;
+ - a wall 1 m away, facing it: depth found 1.00 m, strip error 64.5 without the join search and 0.31 with it;
+diff --git a/src/viewer/warp_renderer.h b/src/viewer/warp_renderer.h
+index b8757a2..0d0dc6e 100644
+--- a/src/viewer/warp_renderer.h
++++ b/src/viewer/warp_renderer.h
+@@ -3,8 +3,9 @@
+ // With a second eye, the main eye stays the camera and covers the middle, untouched. The other eye fills only what the
+ // main eye can't see, on its outer side, blended in over a narrow band at the main eye's edge. Because the eyes are a few
+ // centimetres apart, nearby things would not line up at that join, so a compute shader searches for the depth at which
+-// the two images match best along the join and the other eye is drawn as if its strip were at that depth. That keeps
+-// the join steady for whatever is there (a wall, a hand), at the cost of slight doubling of things at other depths
++// the two images match best in a grid of small tiles along the join, and the other eye is drawn as if each part of its
++// strip were at the depth found there. That keeps the join steady for whatever is there (a wall, a hand), at the cost
++// of slight doubling of things at other depths
+ // inside the strip. Distant scenery lines up either way.
+ #pragma once
+ #include <d3d11.h>
+@@ -274,7 +275,17 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
+ class WarpRenderer {
+ public:
+     static constexpr int kSeamRows = 48;  // ROWS in the shaders
+-    static constexpr int kSeamFloats = 3 * kSeamRows + 3 + 16;  // rows, this frame's rows, clarity, vignette, join shift, strips
++    static constexpr int kSeamCols = 6;   // COLS
++    static constexpr int kSeamTiles = kSeamRows * kSeamCols;
++    // Tiles, this frame's tiles, clarity, vignette, join shift, strips, each row's slope past the band, and the rows as
++    // a whole: this frame's answer, clarity, smoothed.
++    static constexpr int kSeamFloats = 3 * kSeamTiles + 3 + 16 + kSeamRows + 3 * kSeamRows;
++    // The band of the main eye the tiles cover, in its u: on the side of the join, short of its very edge (darkened in
++    // some games).
++    static void JoinBand(bool joinOnRight, float* start, float* end) {
++        *start = joinOnRight ? 0.79f : 0.03f;
++        *end = joinOnRight ? 0.97f : 0.21f;
++    }
+     // One eye's picture and where it looks.
+     struct Eye {
+         ID3D11ShaderResourceView* srv = nullptr;
+@@ -309,19 +320,32 @@ cbuffer Warp : register(b0) {
+     float4 seam;      // x: join width in the main eye's uv, y: other eye present, z: use the measured depth, w: other can blur
+     float4 rowSpan;   // xy: the span in the main eye's v that the join's rows cover, z: undo a measured vignette,
+                       // w: 1 if the join is on the main eye's right edge, -1 on its left
+-    float4 cover;     // x: the main copy's alpha is coverage (picture 1, mask 0), y: the other copy's
++    float4 cover;     // x: the main copy's alpha is coverage (picture 1, mask 0), y: the other copy's,
++                      // zw: the span in the main eye's u that the join's columns of tiles cover
+ };
+ Texture2D source : register(t0);
+ Texture2D other : register(t1);
+-StructuredBuffer<float> seamDepth : register(t2);  // [0, ROWS): inverse depth (1/m) of each row of the join
++StructuredBuffer<float> seamDepth : register(t2);  // [0, TILES): inverse depth (1/m) of each tile of the join, row by row
+ #define ROWS 48
+-#define VIGNETTE (3 * ROWS)                         // seamDepth[VIGNETTE]: the measured vignette strength,
++#define COLS 6
++#define TILES (ROWS * COLS)
++#define VIGNETTE (3 * TILES)                        // seamDepth[VIGNETTE]: the measured vignette strength,
+                                                     // [VIGNETTE + 2]: how far inward the join starts
+-// The join's depth at height v of the main eye, between the two nearest rows.
+-float SeamDepthAt(float v) {
+-    const float f = saturate((v - rowSpan.x) / (rowSpan.y - rowSpan.x)) * ROWS - 0.5;
+-    const int a = clamp((int)floor(f), 0, ROWS - 1), b = min(a + 1, ROWS - 1);
+-    return lerp(seamDepth[a], seamDepth[b], saturate(f - a));
++#define SLOPE (VIGNETTE + 3 + 16)                   // [SLOPE + row]: how the row's depth goes on past the band
++// The join's depth at a point of the main eye, between the four nearest tiles. Past the outermost column, in the strip
++// only the other eye sees, nothing can be measured: the depth goes on as the outermost columns slope (a wall seen at an
++// angle), for up to an eighth of the picture's width.
++float SeamDepthAt(float2 uv) {
++    const float fy = saturate((uv.y - rowSpan.x) / (rowSpan.y - rowSpan.x)) * ROWS - 0.5;
++    const float fx = saturate((uv.x - cover.z) / (cover.w - cover.z)) * COLS - 0.5;
++    const int r0 = clamp((int)floor(fy), 0, ROWS - 1), r1 = min(r0 + 1, ROWS - 1);
++    const int c0 = clamp((int)floor(fx), 0, COLS - 1), c1 = min(c0 + 1, COLS - 1);
++    const float ty = saturate(fy - r0), tx = saturate(fx - c0);
++    const float q = lerp(lerp(seamDepth[r0 * COLS + c0], seamDepth[r0 * COLS + c1], tx), lerp(seamDepth[r1 * COLS + c0], seamDepth[r1 * COLS + c1], tx), ty);
++    const float width = (cover.w - cover.z) / COLS;
++    const float past = rowSpan.w > 0 ? uv.x - (cover.w - 0.5 * width) : (cover.z + 0.5 * width) - uv.x;  // beyond the outermost column's centre
++    const float slope = lerp(seamDepth[SLOPE + r0], seamDepth[SLOPE + r1], ty);
++    return past > 0 ? clamp(q + slope * min(past, 0.12) / width, 0, 4) : q;
+ }
+ SamplerState linearSampler : register(s0);
+ SamplerState mirrorSampler : register(s1);
+@@ -404,13 +428,16 @@ float3 SampleMainUnmasked(float2 uv) {
+ float4 ps_main(VsOut i) : SV_Target {
+     const float3 ray = float3(lerp(outTan.x, outTan.y, i.uv.x), lerp(outTan.z, outTan.w, i.uv.y), -1);
+     float2 uv;
+-    const bool mainAhead = ToUv(float3(dot(row0.xyz, ray), dot(row1.xyz, ray), dot(row2.xyz, ray)), srcTan, uv);
++    const float3 toMain = float3(dot(row0.xyz, ray), dot(row1.xyz, ray), dot(row2.xyz, ray));
++    const bool mainAhead = ToUv(toMain, srcTan, uv);
+     const bool inMain = mainAhead && Inside(uv);
+ 
+     float2 ouv = float2(-1, -1);
+     bool otherAhead = false;
+     if (seam.y > 0.5) {
+-        const float q = seam.z > 0.5 ? SeamDepthAt(uv.y) : 0;
++        // The tiles hold inverse depth along the main eye's axis, and this ray goes -toMain.z along it for each unit
++        // along the output's. With the view turned away from the eye, the two differ by 10% and more toward the sides.
++        const float q = seam.z > 0.5 ? SeamDepthAt(uv) * max(-toMain.z, 0) : 0;
+         const float3 d = float3(dot(orow0.xyz, ray), dot(orow1.xyz, ray), dot(orow2.xyz, ray)) + q * baseline.xyz;
+         otherAhead = ToUv(d, otherTan, ouv);
+     }
+@@ -444,8 +471,12 @@ float4 ps_main(VsOut i) : SV_Target {
+             if ((near > 0 || keep < 1) && seam.w > 0.5) {
+                 if (fill.y > 0 && !coverMain) c = SampleMainUnmasked(uv);  // no coverage: leave the mask out by hand
+                 const float3 luma = float3(0.2126, 0.7152, 0.0722);
+-                const float mainLight = dot(Look(source, uv * uvMax.xy, 1, coverMain).rgb, luma) * undoMain;
+-                const float otherLight = dot(Look(other, ouv * otherUv.xy, 1, coverOther).rgb, luma) * undoOther;
++                // With coverage, compared at a heavy blur: a picture darkening toward its edge is wide and shows there,
++                // while a dark branch against the sky doesn't. At a light blur the branch counted as darkening and was
++                // handed over to the other eye's sky, leaving only its outlines (Into the Radius 2).
++                const float lightLod = coverMain && coverOther ? 4 : 1;
++                const float mainLight = dot(Look(source, uv * uvMax.xy, lightLod, coverMain).rgb, luma) * undoMain;
++                const float otherLight = dot(Look(other, ouv * otherUv.xy, lightLod, coverOther).rgb, luma) * undoOther;
+                 const float ratio = saturate(mainLight / max(otherLight, 0.02));
+                 // No per-pixel brightening: measured on Blade & Sorcery, the main eye doesn't darken toward its edge
+                 // (main/other 0.96 to 1.01 right up to it), and brightening by a per-pixel ratio only ever goes one
+@@ -453,7 +484,7 @@ float4 ps_main(VsOut i) : SV_Target {
+                 // as a whole instead (undoMain, undoOther), and the black mask is handled by handing over.
+                 keep *= lerp(1, smoothstep(0.25, 0.6, ratio), near);
+                 // Where the two still show different things after lining up (something nearer or farther than the
+-                // join's depth for this row), blending would draw it twice. Keep the main eye there instead, unless
++                // join's depth for this tile), blending would draw it twice. Keep the main eye there instead, unless
+                 // it's too dark to use.
+                 if (keep < 1) {
+                     const float3 m = Look(source, uv * uvMax.xy, 2, coverMain).rgb * undoMain;
+@@ -483,11 +514,14 @@ float4 ps_main(VsOut i) : SV_Target {
+     return float4(lerp(fromOther, fromMain, dm + dO > 1e-6 ? dO / (dm + dO) : 0.5), 1);
+ }
+ )";
+-        // The join is searched row by row: for each of ROWS rows along it, 64 depths from infinitely far to 25 cm are
+-        // tried and the one where both eyes agree best is kept, with how clear the answer was. A second pass smooths
+-        // the rows into each other (rows with nothing to go by, like plain sky, borrow from their neighbours and from
+-        // the join as a whole) and over time. One depth for the whole join can't fit a nearby barrel and the sky behind
+-        // it at once; per row it mostly can.
++        // The join is searched tile by tile, ROWS rows by COLS columns across a band of the main eye at its edge: for
++        // each, 64 depths from infinitely far to 25 cm are tried and the one where both eyes agree best is kept, with
++        // how clear the answer was. A second pass smooths the tiles into each other (tiles with nothing to go by, like
++        // plain sky, borrow from their neighbours and from the join as a whole) and over time. One depth for the whole
++        // join can't fit a nearby barrel and the sky behind it at once. One per row can't either when both are in the
++        // same row, which is common at the side: a pillar right at the join with the sky a little further in. The
++        // outermost columns decide what crosses the join. The price: where a near thing's edge cuts through a tile,
++        // the other eye's picture is stretched a little between the two depths, and that moves as the edge moves.
+         static const char kSeamShader[] = R"(
+ cbuffer Seam : register(b0) {
+     float4 r0;        // the other eye from the main eye
+@@ -495,7 +529,7 @@ cbuffer Seam : register(b0) {
+     float4 r2;
+     float4 mainTan;
+     float4 otherTan;
+-    float4 mainUv;    // xy: used area, zw: the join's band, in the main eye's u
++    float4 mainUv;    // xy: used area, zw: the band the columns of tiles cover, in the main eye's u
+     float4 otherUv;   // xy: used area, zw: the rows' span in the main eye's v
+     float4 base;      // xyz: main eye position in the other eye's camera (m), w: largest inverse depth tried
+     float4 ctl;       // x: start over, y: mip level compared, z: how fast the result follows, w: the join is lined up
+@@ -505,24 +539,39 @@ cbuffer Seam : register(b0) {
+ Texture2D mainTex : register(t0);
+ Texture2D otherTex : register(t1);
+ SamplerState linearSampler : register(s0);
+-// [0, ROWS): inverse depth per row, as drawn. [ROWS, 2 ROWS): this frame's answer per row. [2 ROWS, 3 ROWS): how
+-// clear that answer was (0: no answer). [3 ROWS]: the vignette strength as drawn, [3 ROWS + 1]: as measured,
+-// [3 ROWS + 2]: how far inward the join starts, then the strips' brightness (PROFILE).
++// [0, TILES): inverse depth per tile (row * COLS + column), as drawn. [TILES, 2 TILES): this frame's answer per tile.
++// [2 TILES, 3 TILES): how clear that answer was (0: no answer). [3 TILES]: the vignette strength as drawn,
++// [3 TILES + 1]: as measured, [3 TILES + 2]: how far inward the join starts, then the strips' brightness (PROFILE).
+ RWStructuredBuffer<float> result : register(u0);
+ #define CANDIDATES 64
+ #define ROWS 48
+-#define VIGNETTE (3 * ROWS)
++#define COLS 6
++#define TILES (ROWS * COLS)
++#define VIGNETTE (3 * TILES)
++#define SLOPE (VIGNETTE + 3 + 16)
++#define WHOLE (SLOPE + ROWS)         // per row as a whole: [WHOLE + r] this frame's answer, [+ ROWS] its clarity, [+ 2 ROWS] as smoothed
++// The depth a point of the main eye is drawn at: its tile's.
++float DrawnDepth(float2 uv) {
++    const int r = clamp((int)floor((uv.y - otherUv.z) / (otherUv.w - otherUv.z) * ROWS), 0, ROWS - 1);
++    const int c = clamp((int)floor((uv.x - mainUv.z) / (mainUv.w - mainUv.z) * COLS), 0, COLS - 1);
++    return result[r * COLS + c];
++}
+ groupshared float cost[CANDIDATES];
+ [numthreads(CANDIDATES, 1, 1)]
+ void cs_rows(uint id : SV_GroupIndex, uint3 group : SV_GroupID) {
+-    const uint row = group.x;
++    // Columns 0 to COLS - 1 are the tiles; column COLS is the whole row's band in one window, for the rows' fallback.
++    const uint col = group.x, row = group.y, tile = row * COLS + col;
++    const bool whole = col == COLS;
+     const float q = base.w * id / (CANDIDATES - 1);
+-    // Each row compares a window two rows tall, so neighbouring rows overlap.
++    // Each tile compares a window two rows tall and two columns wide (cut at the band's ends), so neighbours overlap.
+     const float centre = lerp(otherUv.z, otherUv.w, (row + 0.5) / ROWS), halfSpan = (otherUv.w - otherUv.z) / ROWS;
++    const float across = lerp(mainUv.z, mainUv.w, (col + 0.5) / COLS), width = (mainUv.w - mainUv.z) / COLS;
++    const float from = whole ? mainUv.z : max(mainUv.z, across - width), to = whole ? mainUv.w : min(mainUv.w, across + width);
++    const int across_ = whole ? 16 : 8;
+     float total = 0, n = 0;
+     for (int j = 0; j < 6; ++j) {
+-        for (int k = 0; k < 16; ++k) {
+-            const float2 uv = float2(lerp(mainUv.z, mainUv.w, (k + 0.5) / 16), centre + halfSpan * ((j + 0.5) / 3 - 1));
++        for (int k = 0; k < across_; ++k) {
++            const float2 uv = float2(lerp(from, to, (k + 0.5) / across_), centre + halfSpan * ((j + 0.5) / 3 - 1));
+             const float3 ray = float3(lerp(mainTan.x, mainTan.y, uv.x), lerp(mainTan.z, mainTan.w, uv.y), -1);
+             const float3 d = float3(dot(r0.xyz, ray), dot(r1.xyz, ray), dot(r2.xyz, ray)) + q * base.xyz;
+             if (d.z > -1e-4) continue;
+@@ -537,7 +586,7 @@ void cs_rows(uint id : SV_GroupIndex, uint3 group : SV_GroupID) {
+             n += 1;
+         }
+     }
+-    cost[id] = n >= 24 ? total / n : 1e9;  // too little overlap to judge
++    cost[id] = n >= (whole ? 24 : 20) ? total / n : 1e9;  // too little overlap to judge
+     GroupMemoryBarrierWithGroupSync();
+     if (id != 0) return;
+     int best = 0;
+@@ -559,30 +608,70 @@ void cs_rows(uint id : SV_GroupIndex, uint3 group : SV_GroupID) {
+     }
+     // How much better the best depth fits than a typical one. Plain areas fit every depth about equally.
+     const float clarity = valid >= CANDIDATES / 2 ? sum / valid - lowest : 0;
+-    result[ROWS + row] = base.w * refined / (CANDIDATES - 1);
+-    result[2 * ROWS + row] = clarity > 0.004 ? clarity : 0;
++    const float answer = base.w * refined / (CANDIDATES - 1);
++    if (whole) {
++        result[WHOLE + row] = answer;
++        result[WHOLE + ROWS + row] = clarity > 0.004 ? clarity : 0;
++        return;
++    }
++    result[TILES + tile] = answer;
++    // Plain sky in a tile this small still comes out at 0.005 to 0.008 from noise (Into the Radius 2), and its depth is
++    // then anything; detail there measured 0.017 and up. Counted from that bar up, so a lone tile just over it can't
++    // carry its neighbours that have nothing (it read a branch 25 m away as 35 cm).
++    result[2 * TILES + tile] = max(clarity - 0.012, 0);
+ }
+-[numthreads(ROWS, 1, 1)]
+-void cs_smooth(uint row : SV_GroupIndex) {
+-    float globalSum = 0, globalWeight = 0, localSum = 0, localWeight = 0;
+-    for (int r = 0; r < ROWS; ++r) {
+-        const float w = result[2 * ROWS + r];
+-        globalSum += w * result[ROWS + r];
+-        globalWeight += w;
+-        const float k = r - (int)row;
+-        const float near = exp(-k * k / 8);  // about two rows either side
+-        localSum += near * w * result[ROWS + r];
+-        localWeight += near * w;
++[numthreads(TILES, 1, 1)]
++void cs_smooth(uint tile : SV_GroupIndex) {
++    // First each row as a whole (WHOLE), as the join was searched before tiles: rows with nothing to go by borrow from
++    // their neighbours and the join as a whole. That's what tiles fall back to.
++    if (tile < ROWS) {
++        float globalSum = 0, globalWeight = 0, localSum = 0, localWeight = 0;
++        for (int r = 0; r < ROWS; ++r) {
++            const float w = result[WHOLE + ROWS + r];
++            globalSum += w * result[WHOLE + r];
++            globalWeight += w;
++            const float k = r - (int)tile;
++            const float near = exp(-k * k / 8);  // about two rows either side
++            localSum += near * w * result[WHOLE + r];
++            localWeight += near * w;
++        }
++        const float previous = result[WHOLE + 2 * ROWS + tile];
++        if (globalWeight > 0) {
++            const float prior = 0.004;  // a weak pull toward the join as a whole
++            const float target = (localSum + prior * globalSum / globalWeight) / (localWeight + prior);
++            result[WHOLE + 2 * ROWS + tile] = ctl.x > 0.5 ? target : lerp(previous, target, ctl.z);
++        } else if (ctl.x > 0.5) {
++            result[WHOLE + 2 * ROWS + tile] = 0;  // nothing anywhere to go by: otherwise the last answer stays
++        }
+     }
+-    const float previous = result[row];
+-    if (globalWeight <= 0) {  // nothing anywhere to go by: keep the last answer
+-        if (ctl.x > 0.5) result[row] = 0;
+-        return;
++    DeviceMemoryBarrierWithGroupSync();
++    // Then the tiles: their own answers where they see clear detail, about two rows up and down but hardly across (the
++    // outermost columns have to keep what crosses the join), and their row's otherwise.
++    const int row = tile / COLS, col = tile % COLS;
++    float localSum = 0, localWeight = 0;
++    for (int t = 0; t < TILES; ++t) {
++        const float w = result[2 * TILES + t];
++        const float dr = t / COLS - row, dc = t % COLS - col;
++        const float near = exp(-dr * dr / 8 - dc * dc);
++        localSum += near * w * result[TILES + t];
++        localWeight += near * w;
+     }
+-    // A weak pull toward the join as a whole, so rows with nothing of their own follow it.
+-    const float prior = 0.004;
+-    const float target = (localSum + prior * globalSum / globalWeight) / (localWeight + prior);
+-    result[row] = ctl.x > 0.5 ? target : lerp(previous, target, ctl.z);
++    const float prior = 0.01;
++    const float target = (localSum + prior * result[WHOLE + 2 * ROWS + row]) / (localWeight + prior);
++    result[tile] = ctl.x > 0.5 ? target : lerp(result[tile], target, ctl.z);
++    DeviceMemoryBarrierWithGroupSync();
++    // Each row's slope past the band, per column: from the three outermost columns, if they lie about on a line (a
++    // wall at an angle). A step between them is a near thing's edge, which says nothing about what's beyond: flat.
++    if (col != 0) return;
++    const bool joinOnRight = mainUv.z > 0.5;
++    const float a = result[row * COLS + (joinOnRight ? COLS - 1 : 0)];
++    const float b = result[row * COLS + (joinOnRight ? COLS - 2 : 1)];
++    const float c = result[row * COLS + (joinOnRight ? COLS - 3 : 2)];
++    const bool straight = abs(a - 2 * b + c) < 0.25 * abs(a - c) + 0.01;
++    // Only from detail seen now in all three: a slope from borrowed depths is made up, and it's multiplied far out.
++    float seen = 1;
++    for (int k = 0; k < 3; ++k) seen = min(seen, result[2 * TILES + row * COLS + (joinOnRight ? COLS - 1 - k : k)]);
++    result[SLOPE + row] = straight && seen > 0 ? 0.5 * (a - c) : 0;
+ }
+ 
+ // Some games darken each eye's picture toward its edges (Into the Radius 2: to about 0.6 at the middle of an edge).
+@@ -629,7 +718,7 @@ void cs_vignette(uint t : SV_GroupIndex) {
+         const float2 uv = (float2(i % GRID, i / GRID) + 0.5) / GRID;
+         if (any(uv < 0.04) || any(uv > 0.96)) continue;
+         const float3 ray = float3(lerp(mainTan.x, mainTan.y, uv.x), lerp(mainTan.z, mainTan.w, uv.y), -1);
+-        const float q = ctl.w > 0.5 ? result[clamp((int)(uv.y * ROWS), 0, ROWS - 1)] : 0;  // the depth it's drawn at
++        const float q = ctl.w > 0.5 ? DrawnDepth(uv) : 0;  // the depth it's drawn at
+         const float3 d = float3(dot(r0.xyz, ray), dot(r1.xyz, ray), dot(r2.xyz, ray)) + q * base.xyz;
+         if (d.z > -1e-4) continue;
+         const float2 tn = d.xy / -d.z;
+@@ -684,7 +773,7 @@ void cs_vignette(uint t : SV_GroupIndex) {
+         const float e = (i % BINS + 0.5) * BIN;
+         const float2 uv = float2(joinOnRight ? 1 - e : e, 0.05 + 0.9 * (i / BINS + 0.5) / PROFILE_ROWS);
+         const float3 ray = float3(lerp(mainTan.x, mainTan.y, uv.x), lerp(mainTan.z, mainTan.w, uv.y), -1);
+-        const float q = ctl.w > 0.5 ? result[clamp((int)(uv.y * ROWS), 0, ROWS - 1)] : 0;
++        const float q = ctl.w > 0.5 ? DrawnDepth(uv) : 0;
+         const float3 d = float3(dot(r0.xyz, ray), dot(r1.xyz, ray), dot(r2.xyz, ray)) + q * base.xyz;
+         if (d.z > -1e-4) continue;
+         const float2 tn = d.xy / -d.z;
+@@ -731,8 +820,10 @@ void cs_vignette(uint t : SV_GroupIndex) {
+             FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "warp", nullptr, nullptr, "ps_main", "ps_5_0", 0, 0, &ps, &errors)) ||
+             FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_rows", "cs_5_0", 0, 0, &csRows, &errors)) ||
+             FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_smooth", "cs_5_0", 0, 0, &csSmooth, &errors)) ||
+-            FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_vignette", "cs_5_0", 0, 0, &csVignette, &errors)))
++            FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_vignette", "cs_5_0", 0, 0, &csVignette, &errors))) {
++            if (errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));  // tests print debug output
+             return false;
++        }
+         if (FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vs_)) ||
+             FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &ps_)) ||
+             FAILED(device->CreateComputeShader(csRows->GetBufferPointer(), csRows->GetBufferSize(), nullptr, &csRows_)) ||
+@@ -824,6 +915,7 @@ void cs_vignette(uint t : SV_GroupIndex) {
+             c.rowSpan[1] = 1.0f;
+             c.rowSpan[2] = second->undoVignette ? 1.0f : 0.0f;
+             c.rowSpan[3] = second->mainPosition[0] < 0 ? 1.0f : -1.0f;  // the other eye is to the right: join on that side
++            JoinBand(second->mainPosition[0] < 0, &c.cover[2], &c.cover[3]);
+             c.seam[1] = 1.0f;
+             c.seam[2] = second->alignSeam ? 1.0f : 0.0f;
+             // Turning the lining up on or off changes what the slower measurements compare, so they start over.
+@@ -863,23 +955,32 @@ void cs_vignette(uint t : SV_GroupIndex) {
+         ctx->PSSetShaderResources(0, 3, none);
+     }
+ 
+-    // The inverse depth (1/m) the join is currently drawn at (the median over its rows), read back from the GPU. For
++    // The inverse depth (1/m) the join is currently drawn at (the median over its tiles), read back from the GPU. For
+     // tests only: it waits.
+     float ReadSeamDepth(ID3D11DeviceContext* ctx) {
+         float all[kSeamFloats];
+         if (!ReadMeasurements(ctx, all)) return -1;
+-        std::nth_element(all, all + kSeamRows / 2, all + kSeamRows);
+-        return all[kSeamRows / 2];
++        std::nth_element(all, all + kSeamTiles / 2, all + kSeamTiles);
++        return all[kSeamTiles / 2];
+     }
+     // The vignette strength being undone, as measured before ignoring small values, and how far inward the join starts
+     // (in the main eye's u). For tests only: it waits.
+     bool ReadVignette(ID3D11DeviceContext* ctx, float* applied, float* measured, float* shift = nullptr, float strips[16] = nullptr) {
+         float all[kSeamFloats];
+         if (!ReadMeasurements(ctx, all)) return false;
+-        *applied = all[3 * kSeamRows];
+-        *measured = all[3 * kSeamRows + 1];
+-        if (shift) *shift = all[3 * kSeamRows + 2];
+-        if (strips) std::memcpy(strips, all + 3 * kSeamRows + 3, 16 * sizeof(float));
++        *applied = all[3 * kSeamTiles];
++        *measured = all[3 * kSeamTiles + 1];
++        if (shift) *shift = all[3 * kSeamTiles + 2];
++        if (strips) std::memcpy(strips, all + 3 * kSeamTiles + 3, 16 * sizeof(float));
++        return true;
++    }
++
++    // Each tile's inverse depth as drawn, row by row, and how clear this frame's answer was. For tests only: it waits.
++    bool ReadSeamTiles(ID3D11DeviceContext* ctx, float depth[kSeamTiles], float clarity[kSeamTiles]) {
++        float all[kSeamFloats];
++        if (!ReadMeasurements(ctx, all)) return false;
++        std::memcpy(depth, all, kSeamTiles * sizeof(float));
++        std::memcpy(clarity, all + 2 * kSeamTiles, kSeamTiles * sizeof(float));
+         return true;
+     }
+ 
+@@ -923,8 +1024,7 @@ private:
+         s.mainUv[1] = main.vMax;
+         // The join is on the main eye's side toward the other eye. Its position seen from the other eye says which.
+         const bool otherIsToTheRight = second.mainPosition[0] < 0;
+-        s.mainUv[2] = otherIsToTheRight ? 0.80f : 0.03f;
+-        s.mainUv[3] = otherIsToTheRight ? 0.97f : 0.20f;
++        JoinBand(otherIsToTheRight, &s.mainUv[2], &s.mainUv[3]);
+         s.otherUv[0] = other.uMax;
+         s.otherUv[1] = other.vMax;
+         s.otherUv[2] = 0.0f;  // the rows cover the main eye's whole height
+@@ -933,7 +1033,7 @@ private:
+         s.base[3] = 4.0f;  // 25 cm
+         s.ctl[0] = seamFresh_ ? 1.0f : 0.0f;
+         s.ctl[1] = 2.0f;
+-        s.ctl[2] = 0.15f;
++        s.ctl[2] = 0.25f;  // follows within about 4 frames: a lag shows as a near thing jumping as it crosses the join
+         s.ctl[3] = second.alignSeam ? 1.0f : 0.0f;
+         s.vig[0] = 5.0f;     // a heavy blur: the vignette is smooth, the picture isn't
+         s.vig[1] = 0.015f;   // about a second to follow
+@@ -951,7 +1051,7 @@ private:
+         ctx->CSSetUnorderedAccessViews(0, 1, seamDepthUav_.GetAddressOf(), nullptr);
+         if (second.alignSeam) {
+             ctx->CSSetShader(csRows_.Get(), nullptr, 0);
+-            ctx->Dispatch(kSeamRows, 1, 1);
++            ctx->Dispatch(kSeamCols + 1, kSeamRows, 1);  // the extra column: each row as a whole
+             ctx->CSSetShader(csSmooth_.Get(), nullptr, 0);  // reads what the rows pass wrote; D3D11 orders the passes
+             ctx->Dispatch(1, 1, 1);
+         }
+diff --git a/tests/test_e2e.cpp b/tests/test_e2e.cpp
+index a7c4f6d..c342e87 100644
+--- a/tests/test_e2e.cpp
++++ b/tests/test_e2e.cpp
+@@ -888,6 +888,8 @@ static void TestBothEyesWarp(IDXGIAdapter* adapter) {
+     const auto isBlack = [](const Rgba& p) { return p.r == 0 && p.g == 0 && p.b == 0; };
+     ID3D11RenderTargetView* none = nullptr;
+ 
++    // Far scenery; a wall 1 m away; or only a post of that wall standing right where the join is, with far scenery
++    // around it: a near thing at the side, which one distance per row of the join can't line up along with the sky.
+     // Facing the wall with the view at the head, the wall's distance along the view is the same everywhere, so the
+     // search can line it up exactly. Turned, with a slightly canted eye and the view lagging, the rotations are tested
+     // and the wall's distance varies, so the join can only be lined up approximately.
+@@ -898,7 +900,8 @@ static void TestBothEyesWarp(IDXGIAdapter* adapter) {
+     const Case cases[] = {{0, 0, 0, 0, false}, {20, 3, -12, 4, true}};
+     for (const Case& cs : cases) {
+     for (int mainEye : {0, 1}) {
+-        for (const float wall : {0.0f, 1.0f}) {
++        for (const int scenery : {0, 1, 2}) {
++            const float wall = scenery > 0 ? 1.0f : 0.0f;
+             const int otherEye = mainEye ^ 1;
+             const pox::Quat head = pox::FromAxisAngle(0, 1, 0, pox::Radians(cs.headYaw));
+             pox::Quat pose[2];
+@@ -906,8 +909,17 @@ static void TestBothEyesWarp(IDXGIAdapter* adapter) {
+             for (int e = 0; e < 2; ++e) {
+                 pose[e] = pox::Mul(head, pox::FromAxisAngle(0, 1, 0, pox::Radians(e == 0 ? cs.cant : -cs.cant)));  // canted outward
+                 pox::Apply(pox::ToMat3(head), pos[e], place[e]);
+-                scene.Draw(ctx.Get(), eyeRtv[e].Get(), eyeVp, pose[e], fov[e], place[e], wall);
+             }
++            // The post stands where the main eye's join meets the wall, 15 cm to either side of it.
++            float postAt[2] = {0, scenery == 2 ? 0.15f : 0.0f};
++            {
++                const float joinTan = mainEye == 0 ? fov[0].left + 0.97f * (fov[0].right - fov[0].left) : fov[1].left + 0.03f * (fov[1].right - fov[1].left);
++                const float dir[3] = {joinTan, 0, -1};
++                float world[3];
++                pox::Apply(pox::ToMat3(pose[mainEye]), dir, world);
++                postAt[0] = place[mainEye][0] + world[0] * ((-wall - place[mainEye][2]) / world[2]);
++            }
++            for (int e = 0; e < 2; ++e) scene.Draw(ctx.Get(), eyeRtv[e].Get(), eyeVp, pose[e], fov[e], place[e], wall, nullptr, false, 0.0f, false, postAt);
+             ctx->OMSetRenderTargets(1, &none, nullptr);
+             const pox::Quat view = pox::Mul(head, pox::Mul(pox::FromAxisAngle(0, 1, 0, pox::Radians(cs.lagYaw)), pox::FromAxisAngle(1, 0, 0, pox::Radians(cs.lagPitch))));
+ 
+@@ -929,12 +941,31 @@ static void TestBothEyesWarp(IDXGIAdapter* adapter) {
+             second.alignSeam = true;
+             for (int k = 0; k < 40; ++k) warp.Render(ctx.Get(), outRtv[2].Get(), 640, 360, main, outFov, false, &second);
+             const float found = warp.ReadSeamDepth(ctx.Get());
++            if (getenv("POX_DEBUG_TILES") && scenery >= 1) {
++                float depth[pox::WarpRenderer::kSeamTiles], clarity[pox::WarpRenderer::kSeamTiles];
++                warp.ReadSeamTiles(ctx.Get(), depth, clarity);
++                for (int row : {12, 24, 36}) {
++                    printf("     row %d:", row);
++                    for (int c = 0; c < pox::WarpRenderer::kSeamCols; ++c) {
++                        float a = 0, b = 0;
++                        pox::WarpRenderer::JoinBand(mainEye == 0, &a, &b);
++                        const float u = a + (b - a) * (c + 0.5f) / pox::WarpRenderer::kSeamCols, v = (row + 0.5f) / pox::WarpRenderer::kSeamRows;
++                        const pox::TanFov& f = fov[mainEye];
++                        const float dir[3] = {f.left + u * (f.right - f.left), f.up + v * (f.down - f.up), -1};
++                        float w[3];
++                        pox::Apply(pox::ToMat3(pose[mainEye]), dir, w);
++                        const float s = (-wall - place[mainEye][2]) / w[2];
++                        printf("  %.3f (true %.3f, clarity %.3f)", depth[row * pox::WarpRenderer::kSeamCols + c], 1 / s, clarity[row * pox::WarpRenderer::kSeamCols + c]);
++                    }
++                    printf("\n");
++                }
++            }
+             float vigApplied = 0, vigMeasured = 0, joinShift = 0;
+             CHECK(warp.ReadVignette(ctx.Get(), &vigApplied, &vigMeasured, &joinShift));
+             CHECK(vigApplied == 0.0f);    // no vignette in this scene
+             CHECK(joinShift <= 0.02f);    // and no darkened edge to move the join past
+             ctx->OMSetRenderTargets(1, &none, nullptr);
+-            scene.Draw(ctx.Get(), outRtv[0].Get(), outVp, view, outFov, place[mainEye], wall);  // 0 holds the truth for now
++            scene.Draw(ctx.Get(), outRtv[0].Get(), outVp, view, outFov, place[mainEye], wall, nullptr, false, 0.0f, false, postAt);  // 0 holds the truth for now
+             ctx->OMSetRenderTargets(1, &none, nullptr);
+ 
+             // Redo the one-eye picture into a separate readback, since 0 now holds the truth.
+@@ -960,17 +991,42 @@ static void TestBothEyesWarp(IDXGIAdapter* adapter) {
+                     mainErr += err(aligned[i], truth[i]);
+                 }
+             }
++            // Around the join: in each row, from 12 pixels inside the main eye's edge to 24 past it.
++            double joinErr = 0;
++            size_t joinCount = 0;
++            for (int y = 0; y < 360; ++y) {
++                int edge = -1;
++                for (int x = 0; x < 640; ++x) {
++                    const int xx = mainEye == 0 ? x : 639 - x;  // walk toward the join
++                    if (!isBlack(single[y * 640 + xx])) edge = xx;
++                }
++                if (edge < 0) continue;
++                for (int k = -12; k <= 24; ++k) {
++                    const int x = mainEye == 0 ? edge + k : edge - k;
++                    if (x < 0 || x >= 640) continue;
++                    joinErr += err(aligned[y * 640 + x], truth[y * 640 + x]);
++                    ++joinCount;
++                }
++            }
++            joinErr /= std::max<size_t>(1, joinCount);
+             const double n = static_cast<double>(std::max<size_t>(1, strip));
+             printf("   %s, main eye %s, %s: uncovered %.1f%% with one eye, %.1f%% with both; strip error %.2f without the join search, %.2f with it; "
+-                   "main area %.2f; depth found %.2f /m; vignette %.3f, join moved in %.3f\n",
+-                   cs.turned ? "turned" : "facing", mainEye == 0 ? "left" : "right", wall > 0 ? "wall at 1 m" : "far scenery", 100.0 * singleBlack / truth.size(),
+-                   100.0 * bothBlack / truth.size(), plainErr / n, alignedErr / n, mainErr / std::max<size_t>(1, mainArea), found, vigMeasured, joinShift);
++                   "main area %.2f; around the join %.2f; depth found %.2f /m; vignette %.3f, join moved in %.3f\n",
++                   cs.turned ? "turned" : "facing", mainEye == 0 ? "left" : "right", scenery == 2 ? "post at 1 m at the join" : wall > 0 ? "wall at 1 m" : "far scenery",
++                   100.0 * singleBlack / truth.size(), 100.0 * bothBlack / truth.size(), plainErr / n, alignedErr / n, mainErr / std::max<size_t>(1, mainArea), joinErr,
++                   found, vigMeasured, joinShift);
+             CHECK(strip > truth.size() / 20);  // the other eye adds a real strip
+             // With the view lagging to one side, part of the gap is where neither eye looks, so it can only shrink.
+             CHECK(cs.turned ? bothBlack < singleBlack : bothBlack < singleBlack / 4);
+             CHECK(mainErr / std::max<size_t>(1, mainArea) < 3.0);  // the main eye's area is still right, join included
+-            if (wall > 0) {
+-                CHECK(plainErr / n > 3 * alignedErr / n);  // without the search, the separation shows
++            if (scenery == 2) {
++                // Which distance is right changes along the strip, so only the join itself can line up. Per row it was
++                // 39 to 41 facing; per tile 5. Turned, the far scenery just past the post's edge is seen by neither
++                // eye's overlap, so it can't be measured: 17 there (32 per row).
++                CHECK(joinErr < (cs.turned ? 20.0 : 8.0));
++            } else if (wall > 0) {
++                CHECK(plainErr / n > 3 * alignedErr / n);
++                CHECK(joinErr < (cs.turned ? 5.0 : 1.0));  // per row it was 3.9 and 5.0 turned  // without the search, the separation shows
+                 if (!cs.turned) {
+                     CHECK(std::fabs(found - 1.0f) < 0.1f);
+                     CHECK(alignedErr / n < 3.0);
+diff --git a/tests/world_scene.h b/tests/world_scene.h
+index e305191..28feaad 100644
+--- a/tests/world_scene.h
++++ b/tests/world_scene.h
+@@ -18,8 +18,9 @@ public:
+ // y: width in uv; z: brightness at the edge; w: width of a fully black mask at the edge). style.x: 1 for a
+ // non-repeating pattern, which motion measurement can't mistake for a shifted copy of itself. style.y: a vignette
+ // around the image's centre, as some games draw: brightness exp(-y d^2), d = 1 at the middle of each edge. style.z: the
+-// scene's darker parts are exactly black, as deep shadow is in some games (Into the Radius 2).
+-cbuffer Camera : register(b0) { float4 row0; float4 row1; float4 row2; float4 tans; float4 place; float4 dim; float4 style; };
++// scene's darker parts are exactly black, as deep shadow is in some games (Into the Radius 2). post: x the centre, y the
++// half width of a post (m): only that part of the wall stands, with far scenery around it.
++cbuffer Camera : register(b0) { float4 row0; float4 row1; float4 row2; float4 tans; float4 place; float4 dim; float4 style; float4 post; };
+ float Hash(float3 p) { return frac(sin(dot(p, float3(127.1, 311.7, 74.7))) * 43758.5453); }
+ float Noise(float3 p) {  // value noise: smooth, and different everywhere
+     const float3 i = floor(p), f = frac(p), u = f * f * (3 - 2 * f);
+@@ -43,8 +44,10 @@ float3 Scene(VsOut i) {
+     float3 d = normalize(float3(dot(row0.xyz, ray), dot(row1.xyz, ray), dot(row2.xyz, ray)));
+     if (place.w > 0 && d.z < -1e-4) {
+         const float3 p = place.xyz + d * ((-place.w - place.z) / d.z);
+-        if (style.x > 0.5) return Detail(float3(p.xy * 12, 0.5));
+-        return float3(0.5 + 0.5 * sin(p.x * 25), 0.5 + 0.5 * sin(p.y * 25), 0.5 + 0.5 * sin((p.x + p.y) * 15));
++        if (post.y <= 0 || abs(p.x - post.x) < post.y) {
++            if (style.x > 0.5) return Detail(float3(p.xy * 12, 0.5));
++            return float3(0.5 + 0.5 * sin(p.x * 25), 0.5 + 0.5 * sin(p.y * 25), 0.5 + 0.5 * sin((p.x + p.y) * 15));
++        }
+     }
+     if (style.x > 0.5) return Detail(d * 14);
+     return float3(0.5 + 0.5 * sin(d.x * 30), 0.5 + 0.5 * sin(d.y * 30), 0.5 + 0.5 * sin((d.x + d.y) * 18));
+@@ -73,7 +76,7 @@ float4 ps_main(VsOut i) : SV_Target {
+             FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &ps_)))
+             return false;
+         D3D11_BUFFER_DESC cb{};
+-        cb.ByteWidth = 28 * 4;
++        cb.ByteWidth = 32 * 4;
+         cb.Usage = D3D11_USAGE_DYNAMIC;
+         cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+         cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+@@ -82,13 +85,15 @@ float4 ps_main(VsOut i) : SV_Target {
+ 
+     // `position` and `wallDistance` only matter with a wall: without one, everything is infinitely far away.
+     void Draw(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv, D3D11_VIEWPORT vp, const pox::Quat& camera, const pox::TanFov& fov,
+-              const float* position = nullptr, float wallDistance = 0.0f, const float* edgeDim = nullptr, bool noise = false, float vignette = 0.0f, bool blackShadows = false) {
++              const float* position = nullptr, float wallDistance = 0.0f, const float* edgeDim = nullptr, bool noise = false, float vignette = 0.0f, bool blackShadows = false,
++              const float* post = nullptr) {
+         const pox::Mat3 m = pox::ToMat3(camera);
+-        float data[28] = {m.m[0][0], m.m[0][1], m.m[0][2], 0, m.m[1][0], m.m[1][1], m.m[1][2], 0,
++        float data[32] = {m.m[0][0], m.m[0][1], m.m[0][2], 0, m.m[1][0], m.m[1][1], m.m[1][2], 0,
+                           m.m[2][0], m.m[2][1], m.m[2][2], 0, fov.left,  fov.right, fov.up,    fov.down,
+                           position ? position[0] : 0, position ? position[1] : 0, position ? position[2] : 0, wallDistance,
+                           edgeDim ? edgeDim[0] : 0, edgeDim ? edgeDim[1] : 0, edgeDim ? edgeDim[2] : 1, edgeDim ? edgeDim[3] : 0,
+-                          noise ? 1.0f : 0.0f, vignette, blackShadows ? 1.0f : 0.0f, 0};
++                          noise ? 1.0f : 0.0f, vignette, blackShadows ? 1.0f : 0.0f, 0,
++                          post ? post[0] : 0, post ? post[1] : 0, 0, 0};
+         D3D11_MAPPED_SUBRESOURCE mapped{};
+         if (FAILED(ctx->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+         std::memcpy(mapped.pData, data, sizeof(data));
+diff --git a/tools/lab/seam_lab.cpp b/tools/lab/seam_lab.cpp
+index 220072f..e6505cf 100644
+--- a/tools/lab/seam_lab.cpp
++++ b/tools/lab/seam_lab.cpp
+@@ -210,6 +210,17 @@ static int Render(const std::wstring& dir, int n, const std::wstring& out, float
+     warp.ReadVignette(ctx.Get(), &undone, &measured, &shift);
+     printf("vignette measured %.3f, undone %.3f, join moved in %.3f\n", measured, undone, shift);
+     printf("seam inverse depth %.3f /m (%.2f m)\n", warp.ReadSeamDepth(ctx.Get()), 1.0f / std::max(warp.ReadSeamDepth(ctx.Get()), 1e-3f));
++    if (GetEnvironmentVariableW(L"POX_LAB_TILES", nullptr, 0) > 0) {  // the join's tiles: depth (1/m) and clarity, every 4th row
++        float depth[pox::WarpRenderer::kSeamTiles], clarity[pox::WarpRenderer::kSeamTiles];
++        warp.ReadSeamTiles(ctx.Get(), depth, clarity);
++        const int step = GetEnvironmentVariableW(L"POX_LAB_ALL_ROWS", nullptr, 0) > 0 ? 1 : 4;
++        for (int r = 0; r < pox::WarpRenderer::kSeamRows; r += step) {
++            printf("  row %2d:", r);
++            for (int c = 0; c < pox::WarpRenderer::kSeamCols; ++c)
++                printf("  %.3f (%.3f)", depth[r * pox::WarpRenderer::kSeamCols + c], clarity[r * pox::WarpRenderer::kSeamCols + c]);
++            printf("\n");
++        }
++    }
+     ctx->CopyResource(staging.Get(), target.Get());
+     D3D11_MAPPED_SUBRESOURCE m{};
+     ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m);
