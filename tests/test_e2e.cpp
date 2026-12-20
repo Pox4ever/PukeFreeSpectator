@@ -1193,6 +1193,111 @@ static void TestMaskFill(IDXGIAdapter* adapter) {
     }
 }
 
+// Deep shadow can be exactly black, like the runtime's lens mask. It must stay black: taking it for the mask let the
+// other eye's shifted picture show through the middle of the main eye's (doubled stairs in Into the Radius 2). The
+// mask itself, at the picture's edge, must still be filled.
+static void TestBlackShadows(IDXGIAdapter* adapter) {
+    puts("-- both eyes, exactly black shadows: kept, while the lens mask is still filled");
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    CHECK(SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx)));
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = d.Height = 1024;
+    d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> eyeTex[2], out[2];
+    ComPtr<ID3D11RenderTargetView> eyeRtv[2], outRtv[2];
+    ComPtr<ID3D11ShaderResourceView> eyeSrv[2];
+    for (int i = 0; i < 2; ++i) {
+        CHECK(SUCCEEDED(device->CreateTexture2D(&d, nullptr, &eyeTex[i])));
+        CHECK(SUCCEEDED(device->CreateRenderTargetView(eyeTex[i].Get(), nullptr, &eyeRtv[i])));
+        CHECK(SUCCEEDED(device->CreateShaderResourceView(eyeTex[i].Get(), nullptr, &eyeSrv[i])));
+    }
+    d.Width = 640;
+    d.Height = 360;
+    for (int i = 0; i < 2; ++i) {
+        CHECK(SUCCEEDED(device->CreateTexture2D(&d, nullptr, &out[i])));
+        CHECK(SUCCEEDED(device->CreateRenderTargetView(out[i].Get(), nullptr, &outRtv[i])));
+    }
+    WorldScene scene;
+    CHECK(scene.Init(device.Get()));
+    const pox::TanFov fov[2] = {{-1.376f, 0.839f, 0.966f, -1.428f}, {-0.839f, 1.376f, 0.966f, -1.428f}};
+    const float pos[2][3] = {{-0.032f, 0, 0}, {0.032f, 0, 0}};
+    const D3D11_VIEWPORT eyeVp{0, 0, 1024, 1024, 0, 1};
+    ID3D11RenderTargetView* none = nullptr;
+    const auto light = [](const Rgba& p) { return 0.2126 * p.r + 0.7152 * p.g + 0.0722 * p.b; };
+    for (int mainEye : {0, 1})
+    for (const bool align : {false, true}) {
+        const int otherEye = mainEye ^ 1;
+        // A wall 1 m away: unaligned, the other eye's picture is far off, so any of it showing through stands out.
+        // The main eye has a black mask at its inner edge.
+        const float dim[4] = {mainEye == 0 ? 1.0f : -1.0f, 1e-4f, 1.0f, 0.05f};
+        const auto drawEyes = [&](const pox::Quat& head) {
+            scene.Draw(ctx.Get(), eyeRtv[mainEye].Get(), eyeVp, head, fov[mainEye], pos[mainEye], 1.0f, dim, false, 0.0f, true);
+            scene.Draw(ctx.Get(), eyeRtv[otherEye].Get(), eyeVp, head, fov[otherEye], pos[otherEye], 1.0f, nullptr, false, 0.0f, true);
+            ctx->OMSetRenderTargets(1, &none, nullptr);
+        };
+        drawEyes(pox::Quat{});
+        pox::WarpRenderer::Eye main;
+        main.srv = eyeSrv[mainEye].Get();
+        main.fov = fov[mainEye];
+        pox::WarpRenderer::SecondEye second;
+        second.srv = eyeSrv[otherEye].Get();
+        second.fov = fov[otherEye];
+        second.alignSeam = align;
+        const pox::TanFov covered = pox::PlaceEyes(pox::Quat{}, pos[mainEye], pox::Quat{}, pos[otherEye], pox::Quat{}, &main, &second);
+        const pox::TanFov outFov = pox::ComputeOutputFov(covered, 0.0f, true, 640.0f / 360.0f);
+        pox::WarpRenderer warp;
+        CHECK(warp.Init(device.Get()));
+        // A shadow touching the picture's side looks like mask until that spot has been lit once, so look around a
+        // little first, as a player does all the time.
+        for (int k = 0; k < 24; ++k) {
+            drawEyes(pox::FromAxisAngle(0, 1, 0, pox::Radians(12.0f * std::sin(k * 0.5f))));
+            warp.Render(ctx.Get(), outRtv[0].Get(), 640, 360, main, outFov, true, &second);
+            ctx->OMSetRenderTargets(1, &none, nullptr);
+        }
+        drawEyes(pox::Quat{});
+        for (int k = 0; k < 40; ++k) warp.Render(ctx.Get(), outRtv[0].Get(), 640, 360, main, outFov, true, &second);
+        ctx->OMSetRenderTargets(1, &none, nullptr);
+        scene.Draw(ctx.Get(), outRtv[1].Get(), D3D11_VIEWPORT{0, 0, 640, 360, 0, 1}, pox::Quat{}, outFov, pos[mainEye], 1.0f, nullptr, false, 0.0f, true);
+        ctx->OMSetRenderTargets(1, &none, nullptr);
+        const auto both = ReadBack(device.Get(), ctx.Get(), out[0].Get());
+        const auto truth = ReadBack(device.Get(), ctx.Get(), out[1].Get());
+        // The main eye alone: what its own picture shows at each point, half-shadow pixels at a shadow's edge included.
+        pox::WarpRenderer plainWarp;
+        CHECK(plainWarp.Init(device.Get()));
+        plainWarp.Render(ctx.Get(), outRtv[1].Get(), 640, 360, main, outFov, false, nullptr);
+        ctx->OMSetRenderTargets(1, &none, nullptr);
+        const auto alone = ReadBack(device.Get(), ctx.Get(), out[1].Get());
+        // Well inside the main eye: shadows stay black. In its mask: something is drawn where the scene is lit.
+        size_t shadow = 0, lit = 0, maskLit = 0, maskBlack = 0;
+        for (int y = 0; y < 360; ++y)
+            for (int x = 0; x < 640; ++x) {
+                const size_t i = static_cast<size_t>(y) * 640 + x;
+                const float tx = outFov.left + (x + 0.5f) / 640 * (outFov.right - outFov.left), ty = outFov.up + (y + 0.5f) / 360 * (outFov.down - outFov.up);
+                const float u = (tx - main.fov.left) / (main.fov.right - main.fov.left), v = (main.fov.up - ty) / (main.fov.up - main.fov.down);
+                const float inner = mainEye == 0 ? 1 - u : u;
+                if (inner > 0.2f && inner < 0.95f && v > 0.05f && v < 0.95f && light(alone[i]) == 0) {
+                    ++shadow;
+                    if (light(both[i]) > 8) ++lit;
+                }
+                if (inner > 0.005f && inner < 0.045f && v > 0.05f && v < 0.95f && light(truth[i]) > 60) {
+                    ++maskLit;
+                    if (light(both[i]) < 4) ++maskBlack;
+                }
+            }
+        printf("   main eye %s, lined up %s: %.1f%% of %zu shadow pixels lit by the other eye; %.1f%% of %zu lit pixels in the mask left black\n",
+               mainEye == 0 ? "left" : "right", align ? "yes" : "no", 100.0 * lit / std::max<size_t>(1, shadow), shadow,
+               100.0 * maskBlack / std::max<size_t>(1, maskLit), maskLit);
+        CHECK(shadow > 10000);
+        CHECK(lit < shadow / 1000);
+        CHECK(maskLit > 500);
+        if (align) CHECK(maskBlack < maskLit / 20);
+    }
+}
+
 static void TestDisabledGame(fake::Layer& l) {
     puts("-- disabled game: every call is forwarded untouched");
     SetEnvironmentVariableW(L"POX_STABILIZER_FORCE_OFF", L"1");
@@ -1264,6 +1369,7 @@ int wmain(int argc, wchar_t** argv) {
     TestBothEyesWarp(adapter.Get());
     TestDarkEdgeAtJoin(adapter.Get());
     TestMaskFill(adapter.Get());
+    TestBlackShadows(adapter.Get());
 
     printf(failures ? "test_e2e: %d FAILED\n" : "test_e2e: all passed\n", failures);
     return failures ? 1 : 0;

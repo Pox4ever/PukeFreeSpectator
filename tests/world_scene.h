@@ -17,7 +17,8 @@ public:
 // place: position, wall distance. dim: darkens toward one side's edge like a lens does (x: -1 left, 1 right, 0 none;
 // y: width in uv; z: brightness at the edge; w: width of a fully black mask at the edge). style.x: 1 for a
 // non-repeating pattern, which motion measurement can't mistake for a shifted copy of itself. style.y: a vignette
-// around the image's centre, as some games draw: brightness exp(-y d^2), d = 1 at the middle of each edge.
+// around the image's centre, as some games draw: brightness exp(-y d^2), d = 1 at the middle of each edge. style.z: the
+// scene's darker parts are exactly black, as deep shadow is in some games (Into the Radius 2).
 cbuffer Camera : register(b0) { float4 row0; float4 row1; float4 row2; float4 tans; float4 place; float4 dim; float4 style; };
 float Hash(float3 p) { return frac(sin(dot(p, float3(127.1, 311.7, 74.7))) * 43758.5453); }
 float Noise(float3 p) {  // value noise: smooth, and different everywhere
@@ -50,6 +51,7 @@ float3 Scene(VsOut i) {
 }
 float4 ps_main(VsOut i) : SV_Target {
     float3 c = Scene(i);
+    if (style.z > 0.5 && dot(c, 1) < 1.2) c = 0;
     if (dim.x != 0) {
         const float fromEdge = dim.x > 0 ? 1 - i.uv.x : i.uv.x;
         c *= lerp(dim.z, 1, smoothstep(0, dim.y, fromEdge));
@@ -80,13 +82,13 @@ float4 ps_main(VsOut i) : SV_Target {
 
     // `position` and `wallDistance` only matter with a wall: without one, everything is infinitely far away.
     void Draw(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv, D3D11_VIEWPORT vp, const pox::Quat& camera, const pox::TanFov& fov,
-              const float* position = nullptr, float wallDistance = 0.0f, const float* edgeDim = nullptr, bool noise = false, float vignette = 0.0f) {
+              const float* position = nullptr, float wallDistance = 0.0f, const float* edgeDim = nullptr, bool noise = false, float vignette = 0.0f, bool blackShadows = false) {
         const pox::Mat3 m = pox::ToMat3(camera);
         float data[28] = {m.m[0][0], m.m[0][1], m.m[0][2], 0, m.m[1][0], m.m[1][1], m.m[1][2], 0,
                           m.m[2][0], m.m[2][1], m.m[2][2], 0, fov.left,  fov.right, fov.up,    fov.down,
                           position ? position[0] : 0, position ? position[1] : 0, position ? position[2] : 0, wallDistance,
                           edgeDim ? edgeDim[0] : 0, edgeDim ? edgeDim[1] : 0, edgeDim ? edgeDim[2] : 1, edgeDim ? edgeDim[3] : 0,
-                          noise ? 1.0f : 0.0f, vignette, 0, 0};
+                          noise ? 1.0f : 0.0f, vignette, blackShadows ? 1.0f : 0.0f, 0};
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(ctx->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
         std::memcpy(mapped.pData, data, sizeof(data));

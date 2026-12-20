@@ -108,6 +108,15 @@ also leave the mask out. Test: the other eye with a 12% mask on its far side, vi
 the true brightness against 90% for the same view without a mask. Checked on grabbed frames: the black wedge in B&S
 at a 20° lag and Into the Radius 2's at 25° are filled.
 
+Black shadows are not mask (2026-12-20): Into the Radius 2 showed a second staircase in the middle of the picture, only
+inside dark areas. Its deep shadows are exactly black, which the mask fill took for lens mask, so the other eye's
+shifted picture (or blur) showed through them. Now the mask is learned by shape: for every 4th row, how far out on each
+side the picture has ever been lit, widening at once and shrinking back very slowly; only black beyond that is mask. It
+starts over when the main eye changes. The older rule that hands dark pixels to the other eye, which worked within 12%
+of every side, now only applies on the side of the join. Until a spot at the picture's side has been lit once, a shadow
+there still counts as mask. Test (`TestBlackShadows`): black shadow pixels replaced went from 100% to 0.0%, and the lens
+mask is still filled. Confirmed live on the same stairs.
+
 `test_e2e` checks it against a camera at the main eye with the wider view, using this headset's measured FOVs:
 - far scenery: uncovered area 19.5% with one eye, 0% with both, strip error 0.15 of 255;
 - a wall 1 m away, facing it: depth found 1.00 m, strip error 64.5 without the join search and 0.31 with it;
