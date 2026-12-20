@@ -1406,12 +1406,12 @@ static void TestGameProfiles() {
     // Copied as text and pasted by someone else, chat clutter and all.
     general = pox::GameLook{};
     general.gammaFix = true;
-    const std::wstring text = load(L"J\u00F6rd.exe").Text(look, general);
-    CHECK(pox::ParseProfile(text).size() == 5);  // name, exe, the preset, both eyes, and gamma as it differs from theirs
+    const std::wstring text = load(L"J\u00F6rd.exe").Text(look);
+    CHECK(pox::ParseProfile(text).size() == 10);  // name, exe, the preset and all seven switches
     look.presetName = L"Custom";
     look.custom.deadZoneDeg = 12.5f;
-    const pox::PastedProfile pasted = pox::ReadPasted(L"try this:\n```ini\n" + load(L"J\u00F6rd.exe").Text(look, general) + L"```\nhave fun");
-    CHECK(pasted.Ok() && pasted.name == L"J\u00F6rd" && pasted.settings.size() == 7);
+    const pox::PastedProfile pasted = pox::ReadPasted(L"try this:\n```ini\n" + load(L"J\u00F6rd.exe").Text(look) + L"```\nhave fun");
+    CHECK(pasted.Ok() && pasted.name == L"J\u00F6rd" && pasted.settings.size() == 12);
     load(L"J\u00F6rd.exe").Replace(pasted);
     back = general;
     load(L"j\u00F6rd.exe").Apply(&back);

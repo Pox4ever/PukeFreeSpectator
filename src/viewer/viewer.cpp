@@ -369,7 +369,7 @@ private:
             look.presetName = kCustomName;
             look.custom = p->params;
         }
-        SetStatus(PutText(game_.Text(look, general_)) ? L"Copied, ready to paste" : L"Couldn't copy");
+        SetStatus(PutText(game_.Text(look)) ? L"Copied, ready to paste" : L"Couldn't copy");
     }
 
     // And settings someone else copied. They say themselves which game they're for; it needn't be the one running.

@@ -111,6 +111,7 @@ Click 'Gamma' | Out-Null; Start-Sleep -Milliseconds 800
 Check "change kept for the game, and only that: gamma '$(Own gammaFix)', preset '$(Own presetName)'" ((Own 'gammaFix') -eq '1' -and -not (Own 'presetName'))
 Click 'CopyGame' | Out-Null; New-Item -ItemType Directory -Force "$Settings\copied" | Out-Null
 Copy-Item "$Settings\clipboard.txt" "$Settings\copied\Fake Game.ini"; Shot 'game_copied'
+$copied = @(Get-Content "$Settings\clipboard.txt"); Check "every setting is copied" (-not ('presetName', 'symmetric', 'bothEyes', 'alignSeam', 'undoVignette', 'fillEdges', 'gammaFix', 'keepUpright' | Where-Object { -not ($copied -like "$_=*") }))
 Check 'the copied text passes the check for profiles' (-not (& $checkProfiles -Dir "$Settings\copied" | Select-String 'FAIL'))
 $text = "look:`n" + [IO.File]::ReadAllText("$Settings\clipboard.txt").Replace('presetName=Mild', 'presetName=Narrow')
 [IO.File]::WriteAllText("$Settings\clipboard.txt", $text); Click 'PasteGame' | Out-Null

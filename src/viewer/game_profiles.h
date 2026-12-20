@@ -287,15 +287,14 @@ public:
     // The player has their own file for this game already.
     bool HasOwn() const { return !ownPath_.empty(); }
 
-    // The profile as text to give to someone. It lists what differs from the player's general settings or from the
-    // program's own defaults: what the game needs may be either.
-    std::wstring Text(const GameLook& look, const GameLook& general) const {
-        const IniLines now = LookLines(look), mine = LookLines(general), defaults = LookLines({});
+    // The profile as text to give to someone. It lists every setting, so that they see the same as the player: one left
+    // out would stay as they have it. Custom's numbers are only there with Custom, as nothing else uses them.
+    std::wstring Text(const GameLook& look) const {
         std::wstring text = L"[game]\r\nname=" + name_ + L"\r\nexe=" + exe_ + L"\r\n[settings]\r\n";
-        for (size_t i = 0; i < now.size(); ++i) {
+        const IniLines lines = LookLines(look);
+        for (size_t i = 0; i < lines.size(); ++i) {
             const bool slider = i >= 1 && i <= std::size(kLookNumbers);
-            if (slider ? look.presetName == L"Custom" : i == 0 || now[i].second != mine[i].second || now[i].second != defaults[i].second)
-                text += now[i].first + L"=" + now[i].second + L"\r\n";
+            if (!slider || look.presetName == L"Custom") text += lines[i].first + L"=" + lines[i].second + L"\r\n";
         }
         return text;
     }

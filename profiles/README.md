@@ -20,13 +20,14 @@ settings listed below. The ones in this folder come with the program, so those w
 ## Share yours
 
 1. Start the game, choose "This game's own" in the panel and change what you like.
-2. Press "Copy", and paste it wherever you want: a chat, a forum, an issue.
+2. Press "Copy", and paste it wherever you want: a chat, a forum, an issue. It holds all settings, so others see what
+   you see.
 
 ## Add it to the program
 
 1. On GitHub, in this folder, choose "Add file", then "Create new file". Name it after the game, ending in `.ini`.
-2. Paste. Check the game's name, and delete the lines that are your taste rather than what the game needs (often
-   `presetName`).
+2. Paste. Check the game's name, and keep only the lines the game needs: whatever isn't listed stays as each player
+   has it. Your favourite `presetName`, for example, is better left out.
 3. Press "Commit changes", then "Propose changes". GitHub makes the Pull Request; say in it what looked wrong without
    these settings.
 
