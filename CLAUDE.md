@@ -51,12 +51,11 @@ its absolute path, and run registration tools (`vrpathreg`, `capture_driver.ps1`
 ### What's known and what isn't
 
 - The layer should work as is: nothing in it depends on the headset. Not tried on an Index.
-- **The compositor DLL is the risk.** Everything it relies on was found with SteamVR 2.18.4 in *driver direct mode*
-  (vrcompositor.txt: "Headset is using driver direct mode"), which is how Virtual Desktop connects. An Index uses
-  SteamVR's normal direct mode, where the compositor draws to the display itself. That may be a different code path with
-  different buffers.
-- SteamVR has updated since 2.18.4, and neither the DLL nor the driver has been run on the newer version. Check it on the
-  Quest first (below), so a SteamVR change and an Index difference don't get mixed up.
+- **The compositor DLL is the risk.** Everything it relies on was found in *driver direct mode* (vrcompositor.txt:
+  "Headset is using driver direct mode"), which is how Virtual Desktop connects. An Index uses SteamVR's normal direct
+  mode, where the compositor draws to the display itself. That may be a different code path with different buffers.
+- The DLL works on SteamVR 2.18.4 and 2.19.7 (v1796954977) with the Quest. So if the Index PC runs 2.19.7 and it fails
+  there, the cause is the Index's mode, not a SteamVR change. The capture driver hasn't been run on 2.19.7.
 
 What the DLL expects, all in `pox_compositor.cpp`:
 
@@ -66,15 +65,24 @@ What the DLL expects, all in `pox_compositor.cpp`:
 3. Each eye's three images, shared textures of the same size, bound together at pixel shader slots 0-2 right after that
    eye's buffer (`OnViewsBound`), and named `ColorTextureSet-Process<pid>-Image<n>`.
 
-### First, on the Quest (about 5 minutes)
+### Baseline to compare with (Quest, SteamVR 2.19.7, Blade & Sorcery, 2026-12-20)
 
-Tests the DLL on the current SteamVR:
+```
+18:13:04  vrcompositor starts
+18:13:25  pox_compositor loaded in pid 43960; device hooks: 1
+18:13:26  context 1 hooked: 1
+18:13:26  context search 1: 1 found
+18:13:26  eyes identified, separation 64.3 mm
+18:37:32  eye 0 now uses images 3072x3264, view format 29, name 'ColorTextureSet-Process2168-Image0'
+18:37:32  eye 1 now uses images 3072x3264, view format 29, name 'ColorTextureSet-Process2168-Image0'
+18:37:32  sharing the game's image: 3072x3264, view format 29, generation 1, second eye yes
+```
 
-1. `tools\capture_driver.ps1 off`, then restart SteamVR and the viewer.
-2. Start Blade & Sorcery or Half-Life: Alyx and wait 20 s. The title should say `(compositor)`.
-3. `tools\capture_driver.ps1 on`, and restart SteamVR.
+90 frames per second from vrcompositor, no gaps, no pose jumps. The first five lines came before any game was running,
+so on the Index the buffer layout can be checked with just SteamVR open.
 
-If it doesn't, a SteamVR update broke the DLL: fix that first, with the steps under "If the title stays on waiting".
+To repeat this on the Quest after a SteamVR update: `tools\capture_driver.ps1 off`, restart SteamVR and the viewer, start
+a game; then `on` and restart SteamVR.
 
 ### On the Index PC
 
