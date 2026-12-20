@@ -213,7 +213,7 @@ can't see some of theirs. That's why a per-user registration made from the app l
 from the app, and why the game's real `layer.log` seemed empty. All-users (HKLM) changes and elevated scripts
 are real. To inspect the real files from inside the app, start a process through WMI (`Win32_Process.Create`).
 
-The layer is installed for all users in `C:\Program Files\pox-vr-tools`, so rerun
+The layer is installed for all users in `C:\Program Files\PukeFreeSpectator`, so rerun
 `scripts/install-layer-machine.ps1` after each rebuild. `scripts/install-layer.ps1` should work for per-user
 installs when run from a normal terminal, though that hasn't been tested.
 

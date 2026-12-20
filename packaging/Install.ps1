@@ -1,6 +1,6 @@
 <#
-Installs pox-vr-tools for all users: the viewer, the SteamVR capture DLL and the OpenXR layer, into
-C:\Program Files\pox-vr-tools. Run through Install.cmd, which asks for administrator rights.
+Installs PukeFreeSpectator for all users: the viewer, the SteamVR capture DLL and the OpenXR layer, into
+C:\Program Files\PukeFreeSpectator. Run through Install.cmd, which asks for administrator rights.
 
 -TestTarget <folder> installs the files into that folder only (no registry, no shortcuts, no admin needed), to check
 the package.
@@ -23,11 +23,11 @@ try {
     if (-not $testing) {
         $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         if (-not $admin) { throw 'Run Install.cmd: it needs administrator rights.' }
-        if (-not [Environment]::Is64BitOperatingSystem) { throw 'pox-vr-tools needs 64-bit Windows.' }
+        if (-not [Environment]::Is64BitOperatingSystem) { throw 'PukeFreeSpectator needs 64-bit Windows.' }
     }
     $required = 'pox_viewer.exe', 'pox_compositor.dll', 'pox_layer.dll', 'XR_APILAYER_POX_stabilizer.json', 'Uninstall.ps1', 'Collect-Logs.ps1'
     foreach ($f in $required) { if (-not (Test-Path (Join-Path $source $f))) { throw "The package is incomplete: $f is missing. Extract the whole zip and run Install.cmd again." } }
-    $target = if ($testing) { $TestTarget } else { Join-Path $env:ProgramFiles 'pox-vr-tools' }
+    $target = if ($testing) { $TestTarget } else { Join-Path $env:ProgramFiles 'PukeFreeSpectator' }
 
     # A running viewer would hold its files; it's safe to close.
     $viewer = Get-Process pox_viewer -ErrorAction SilentlyContinue
@@ -68,10 +68,42 @@ try {
     New-ItemProperty -Path $key -Name $manifest -PropertyType DWord -Value 0 -Force | Out-Null
     Write-Host 'OpenXR layer registered.'
 
+    # An install from when this was called pox-vr-tools: its layer must go, or games would load the layer twice.
+    function Remove-OldInstall($oldTarget, $newTarget, $layerKey, $appsKey, $links) {
+        $found = $false
+        if (Test-Path $layerKey) {
+            foreach ($name in (Get-Item $layerKey).Property) {
+                if ($name -like '*\pox-vr-tools\XR_APILAYER_POX_stabilizer.json') { Remove-ItemProperty -Path $layerKey -Name $name; $found = $true }
+            }
+        }
+        foreach ($l in $links) { if (Test-Path $l) { Remove-Item $l -Force; $found = $true } }
+        if (Test-Path $appsKey) { Remove-Item $appsKey -Recurse -Force; $found = $true }
+        # The capture driver, if it was registered from the old folder, moves to the new one.
+        $vrpaths = Join-Path $env:LOCALAPPDATA 'openvr\openvrpaths.vrpath'
+        $old = Join-Path $oldTarget 'capture_driver\poxcapture'
+        if (Test-Path $vrpaths) {
+            $paths = Get-Content $vrpaths -Raw | ConvertFrom-Json
+            $vrpathreg = Join-Path (@($paths.runtime)[0]) 'bin\win64\vrpathreg.exe'
+            if ((@($paths.external_drivers) | Where-Object { $_ -and $_.TrimEnd('\') -eq $old }) -and (Test-Path $vrpathreg)) {
+                & $vrpathreg removedriver $old
+                & $vrpathreg adddriver (Join-Path $newTarget 'capture_driver\poxcapture')
+                Write-Host 'Capture driver moved to the new folder.'
+            }
+        }
+        if (Test-Path $oldTarget) {
+            $found = $true
+            try { Remove-Item -LiteralPath $oldTarget -Recurse -Force }
+            catch { Write-Host "The old folder $oldTarget is still in use. It does nothing any more; delete it after closing SteamVR and games." -ForegroundColor Yellow }
+        }
+        if ($found) { Write-Host 'Removed the install from its old name, pox-vr-tools.' }
+    }
+    Remove-OldInstall (Join-Path $env:ProgramFiles 'pox-vr-tools') $target $key 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\pox-vr-tools' @(
+        (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\pox-vr-tools.lnk'), (Join-Path $env:PUBLIC 'Desktop\pox-vr-tools.lnk'))
+
     # Shortcuts in the Start menu and on the desktop, for every user.
     $shell = New-Object -ComObject WScript.Shell
     $exe = Join-Path $target 'pox_viewer.exe'
-    foreach ($lnk in (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\pox-vr-tools.lnk'), (Join-Path $env:PUBLIC 'Desktop\pox-vr-tools.lnk')) {
+    foreach ($lnk in (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\PukeFreeSpectator.lnk'), (Join-Path $env:PUBLIC 'Desktop\PukeFreeSpectator.lnk')) {
         $s = $shell.CreateShortcut($lnk)
         $s.TargetPath = $exe
         $s.WorkingDirectory = $target
@@ -82,16 +114,16 @@ try {
 
     # An entry in Settings > Apps, so it can be removed from there too.
     $version = if (Test-Path (Join-Path $target 'version.txt')) { (Get-Content (Join-Path $target 'version.txt') -TotalCount 1).Trim() } else { '' }
-    $apps = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\pox-vr-tools'
+    $apps = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PukeFreeSpectator'
     if (-not (Test-Path $apps)) { New-Item -Path $apps | Out-Null }
     $uninstall = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $target 'Uninstall.ps1')`""
-    $values = @{ DisplayName = 'pox-vr-tools'; DisplayVersion = $version; Publisher = 'pox-vr-tools'; InstallLocation = $target;
+    $values = @{ DisplayName = 'PukeFreeSpectator'; DisplayVersion = $version; Publisher = 'PukeFreeSpectator'; InstallLocation = $target;
                  DisplayIcon = $exe; UninstallString = $uninstall }
     foreach ($k in $values.Keys) { New-ItemProperty -Path $apps -Name $k -PropertyType String -Value $values[$k] -Force | Out-Null }
     foreach ($k in 'NoModify', 'NoRepair') { New-ItemProperty -Path $apps -Name $k -PropertyType DWord -Value 1 -Force | Out-Null }
 
     Write-Host ''
-    Write-Host "pox-vr-tools $version is installed." -ForegroundColor Green
+    Write-Host "PukeFreeSpectator $version is installed." -ForegroundColor Green
     Write-Host 'Start it from the desktop shortcut, then start SteamVR and a game. README.txt has the details.'
 } catch {
     Write-Host ''

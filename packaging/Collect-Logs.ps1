@@ -1,5 +1,5 @@
 <#
-Gathers what's needed to see why pox-vr-tools misbehaves on this PC into one zip on the desktop: its own logs and
+Gathers what's needed to see why PukeFreeSpectator misbehaves on this PC into one zip on the desktop: its own logs and
 settings, SteamVR's logs, and a short system summary (Windows, graphics cards, SteamVR version, what's installed and
 registered). Nothing is sent anywhere; send the zip yourself. Run through Collect-Logs.cmd, as your normal user.
 
@@ -8,15 +8,15 @@ registered). Nothing is sent anywhere; send the zip yourself. Run through Collec
 param([string]$Out = '')
 $ErrorActionPreference = 'Continue'
 $stamp = Get-Date -Format 'yyyy-MM-dd_HHmm'
-if (-not $Out) { $Out = Join-Path ([Environment]::GetFolderPath('Desktop')) "pox-vr-tools-logs-$stamp.zip" }
-$work = Join-Path $env:TEMP "pox-vr-tools-logs-$stamp"
+if (-not $Out) { $Out = Join-Path ([Environment]::GetFolderPath('Desktop')) "PukeFreeSpectator-logs-$stamp.zip" }
+$work = Join-Path $env:TEMP "PukeFreeSpectator-logs-$stamp"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 
 # Our own files: logs, settings, the list of games the layer leaves alone.
-$data = Join-Path $env:LOCALAPPDATA 'pox-vr-tools'
-if (Test-Path $data) { Copy-Item (Join-Path $data '*') (New-Item -ItemType Directory -Force -Path (Join-Path $work 'pox-vr-tools')) -Recurse -Force }
-$tempLayerLog = Join-Path $env:TEMP 'pox-vr-tools-layer.log'
-if (Test-Path $tempLayerLog) { Copy-Item $tempLayerLog (Join-Path $work 'pox-vr-tools') -Force }
+$data = Join-Path $env:LOCALAPPDATA 'PukeFreeSpectator'
+if (Test-Path $data) { Copy-Item (Join-Path $data '*') (New-Item -ItemType Directory -Force -Path (Join-Path $work 'PukeFreeSpectator')) -Recurse -Force }
+$tempLayerLog = Join-Path $env:TEMP 'PukeFreeSpectator-layer.log'
+if (Test-Path $tempLayerLog) { Copy-Item $tempLayerLog (Join-Path $work 'PukeFreeSpectator') -Force }
 
 # SteamVR's logs: the server (which headset, which drivers), the compositor (where the capture DLL runs) and the
 # viewer's own SteamVR connection.
@@ -38,9 +38,9 @@ if ($os) { $summary.Add("Windows: $($os.Caption) $($os.Version) build $($os.Buil
 foreach ($gpu in Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue) {
     $summary.Add("Graphics: $($gpu.Name), driver $($gpu.DriverVersion), $($gpu.CurrentHorizontalResolution)x$($gpu.CurrentVerticalResolution) @ $($gpu.CurrentRefreshRate) Hz")
 }
-$installed = Join-Path $env:ProgramFiles 'pox-vr-tools'
+$installed = Join-Path $env:ProgramFiles 'PukeFreeSpectator'
 $summary.Add('')
-$summary.Add("pox-vr-tools installed in $installed`: $(Test-Path $installed)")
+$summary.Add("PukeFreeSpectator installed in $installed`: $(Test-Path $installed)")
 if (Test-Path (Join-Path $installed 'version.txt')) { $summary.Add("Version: $((Get-Content (Join-Path $installed 'version.txt') -TotalCount 1).Trim())") }
 foreach ($f in Get-ChildItem $installed -Recurse -File -ErrorAction SilentlyContinue) {
     $summary.Add("  $($f.FullName.Substring($installed.Length + 1))  $($f.Length) bytes  $($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))")

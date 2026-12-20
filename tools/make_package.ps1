@@ -1,5 +1,5 @@
 <#
-Builds the package to give someone: dist\pox-vr-tools-<version>\ and the same as a zip beside it. Run build.cmd first;
+Builds the package to give someone: dist\PukeFreeSpectator-<version>\ and the same as a zip beside it. Run build.cmd first;
 this only collects what it built, with the install scripts and README from packaging\.
 
   make_package.ps1 [-Version 2026.11.08]
@@ -11,7 +11,7 @@ $build = Join-Path $root 'build'
 $packaging = Join-Path $root 'packaging'
 
 # What goes in, from where. The package layout: launchers and README at the top, everything else under files\, which
-# Install.ps1 copies as is into Program Files\pox-vr-tools.
+# Install.ps1 copies as is into Program Files\PukeFreeSpectator.
 $files = [ordered]@{
     'files\pox_viewer.exe'                                         = Join-Path $build 'pox_viewer.exe'
     'files\pox_compositor.dll'                                     = Join-Path $build 'pox_compositor.dll'
@@ -39,7 +39,7 @@ if ((Test-Path $newViewer) -and (Get-FileHash $newViewer).Hash -ne (Get-FileHash
     throw 'build\pox_viewer.exe differs from pox_viewer_new.exe: close the viewer and run build.cmd again.'
 }
 
-$name = "pox-vr-tools-$Version"
+$name = "PukeFreeSpectator-$Version"
 $dist = Join-Path $root 'dist'
 $out = Join-Path $dist $name
 $zip = "$out.zip"

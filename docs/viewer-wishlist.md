@@ -16,7 +16,7 @@ Display Capture should skip it, though that hasn't been checked in OBS.
 ## 3. Named presets
 
 Built. Picking Custom shows the sliders, and "Save as preset" stores them under a chosen name, for example one per
-game. Saved presets are in `%LOCALAPPDATA%\pox-vr-tools\presets.ini`.
+game. Saved presets are in `%LOCALAPPDATA%\PukeFreeSpectator\presets.ini`.
 
 Possible follow-up: choose a preset automatically for each game. The capture DLL already knows which process
 submitted the image, so this is possible, but it hasn't been requested.

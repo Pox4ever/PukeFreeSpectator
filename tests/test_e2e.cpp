@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "../src/common/data_dir.h"
 #include "../src/viewer/capture_reader.h"
 #include "../src/viewer/warp_renderer.h"
 #include "world_scene.h"
@@ -1298,6 +1299,52 @@ static void TestBlackShadows(IDXGIAdapter* adapter) {
     }
 }
 
+// The settings folder under the project's new name picks up the old one's settings once, and leaves the old one alone.
+static void TestSettingsCarryOver() {
+    puts("-- settings carried over from the old folder name");
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring local = std::wstring(temp) + L"pox_data_dir_test_" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring oldDir = local + L"\\pox-vr-tools", newDir = local + L"\\PukeFreeSpectator";
+    CreateDirectoryW(local.c_str(), nullptr);
+    CreateDirectoryW(oldDir.c_str(), nullptr);
+    const auto put = [](const std::wstring& path, const char* text) {
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, path.c_str(), L"wb") == 0 && f) {
+            fputs(text, f);
+            fclose(f);
+        }
+    };
+    const auto get = [](const std::wstring& path) {
+        std::string s;
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, path.c_str(), L"rb") == 0 && f) {
+            char b[64] = {};
+            fread(b, 1, 63, f);
+            s = b;
+            fclose(f);
+        }
+        return s;
+    };
+    put(oldDir + L"\\viewer.ini", "mine");
+    put(oldDir + L"\\presets.ini", "saved");
+    put(oldDir + L"\\layer.log", "old log");
+    CHECK(pox::DataDirIn(local) == newDir);
+    CHECK(get(newDir + L"\\viewer.ini") == "mine" && get(newDir + L"\\presets.ini") == "saved");
+    CHECK(get(newDir + L"\\layer.log").empty());           // logs stay behind
+    CHECK(get(oldDir + L"\\viewer.ini") == "mine");        // and the old folder is untouched
+    put(newDir + L"\\viewer.ini", "changed");
+    CHECK(pox::DataDirIn(local) == newDir);
+    CHECK(get(newDir + L"\\viewer.ini") == "changed");     // only the first time
+    for (const wchar_t* f : {L"\\viewer.ini", L"\\presets.ini", L"\\layer.log"}) {
+        DeleteFileW((oldDir + f).c_str());
+        DeleteFileW((newDir + f).c_str());
+    }
+    RemoveDirectoryW(oldDir.c_str());
+    RemoveDirectoryW(newDir.c_str());
+    RemoveDirectoryW(local.c_str());
+}
+
 static void TestDisabledGame(fake::Layer& l) {
     puts("-- disabled game: every call is forwarded untouched");
     SetEnvironmentVariableW(L"POX_STABILIZER_FORCE_OFF", L"1");
@@ -1370,6 +1417,7 @@ int wmain(int argc, wchar_t** argv) {
     TestDarkEdgeAtJoin(adapter.Get());
     TestMaskFill(adapter.Get());
     TestBlackShadows(adapter.Get());
+    TestSettingsCarryOver();
 
     printf(failures ? "test_e2e: %d FAILED\n" : "test_e2e: all passed\n", failures);
     return failures ? 1 : 0;

@@ -1,5 +1,5 @@
-pox-vr-tools
-============
+PukeFreeSpectator
+=================
 
 A stabilized spectator view of your VR game, in a window on your desktop: smooth like a camera instead of shaking
 with your head, without SteamVR's overlays. Made for streaming or recording (OBS can capture the window).
@@ -16,7 +16,7 @@ Install
 -------
 1. Extract the whole zip somewhere (any folder).
 2. Double-click Install.cmd. Windows asks for administrator rights: say yes.
-   It installs into C:\Program Files\pox-vr-tools and adds a "pox-vr-tools" shortcut to the desktop and Start menu.
+   It installs into C:\Program Files\PukeFreeSpectator and adds a "PukeFreeSpectator" shortcut to the desktop and Start menu.
 3. Only if you use a Quest through Virtual Desktop: also run "Capture driver (Quest + Virtual Desktop only).cmd".
    Valve Index and other headsets: skip this, it does nothing for them.
 
@@ -26,7 +26,7 @@ The files aren't signed, which is why it asks.
 
 Use
 ---
-1. Start pox-vr-tools (desktop shortcut). A window and a small controls panel open.
+1. Start PukeFreeSpectator (desktop shortcut). A window and a small controls panel open.
 2. Start SteamVR and a game, as usual.
 3. The window title says where the picture comes from:
      "overlay-free capture (game)"        an OpenXR game, captured inside the game
@@ -39,25 +39,25 @@ Controls: T shows or hides the controls panel. The presets (Wide, Narrow, Mild, 
 "Off" shows your head movement unchanged. In the panel you can pick your dominant eye, use both eyes for a wider view,
 blur-fill the black edges that appear when you turn fast, and set the output size for OBS.
 
-OBS: add a "Window Capture" (or "Game Capture") of the pox-vr-tools window.
+OBS: add a "Window Capture" (or "Game Capture") of the PukeFreeSpectator window.
 
 
 Games with anti-cheat
 ---------------------
 The OpenXR part loads into OpenXR games. For an online game with anti-cheat, leave it out: add the game's exe name
 (for example SomeGame-Win64-Shipping.exe) on its own line to
-  %LOCALAPPDATA%\pox-vr-tools\disabled-games.txt
+  %LOCALAPPDATA%\PukeFreeSpectator\disabled-games.txt
 (paste that path into Explorer's address bar to get there).
 
 
 Something doesn't work?
 -----------------------
-Double-click Collect-Logs.cmd. It puts a zip of the logs on your desktop (pox-vr-tools' and SteamVR's logs, settings,
+Double-click Collect-Logs.cmd. It puts a zip of the logs on your desktop (PukeFreeSpectator's and SteamVR's logs, settings,
 and a short system summary: Windows version, graphics card, SteamVR version; no other files, and nothing is sent).
 Send that zip to whoever gave you this, and say which game and what you saw.
 
 
 Uninstall
 ---------
-Double-click Uninstall.cmd (or remove "pox-vr-tools" in Settings > Apps). Close SteamVR and games first.
-Your settings and logs stay in %LOCALAPPDATA%\pox-vr-tools; delete that folder too if you want them gone.
+Double-click Uninstall.cmd (or remove "PukeFreeSpectator" in Settings > Apps). Close SteamVR and games first.
+Your settings and logs stay in %LOCALAPPDATA%\PukeFreeSpectator; delete that folder too if you want them gone.

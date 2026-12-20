@@ -62,7 +62,7 @@ over 5 s: 450 frames (90 per second) from vrserver, none skipped. The viewer say
 
 - **Code:** `src/capture_driver/capture_driver.cpp`, built to `build/capture_driver/poxcapture` (manifest plus
   `bin/win64/driver_poxcapture.dll`). Install, remove, off/on and status: `tools/capture_driver.ps1`. It writes
-  `capture_driver.log` in `%LOCALAPPDATA%\pox-vr-tools`; a file `capture_driver_off` there keeps it idle.
+  `capture_driver.log` in `%LOCALAPPDATA%\PukeFreeSpectator`; a file `capture_driver_off` there keeps it idle.
 - **Beyond the probe:** it checks every 2 s that the oculus driver's pointers still lead to it, and looks them up
   again if a new LibOVR session rewrote them. Copying stops for good after 20 exceptions. At shutdown it puts the
   pointers back and waits for frames still inside it. It logs a one-line summary every minute.

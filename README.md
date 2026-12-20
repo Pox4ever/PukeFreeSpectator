@@ -1,8 +1,7 @@
 # PukeFreeSpectator
 
 A stabilized spectator view of a VR game in a desktop window: smooth like a camera instead of shaking with the player's
-head, without SteamVR's overlays. For streaming and recording with OBS. (The code and installed files use the working
-name `pox-vr-tools`.)
+head, without SteamVR's overlays. For streaming and recording with OBS.
 
 Works today on a Quest 3 through Virtual Desktop and SteamVR. **Valve Index is the next target and hasn't been tried.**
 
@@ -37,7 +36,7 @@ Each test ends with "all passed". They need a real graphics card, but no headset
 powershell -ExecutionPolicy Bypass -File tools\make_package.ps1
 ```
 
-That makes `dist\pox-vr-tools-<date>.zip`. Extract it and run `Install.cmd` (asks for administrator rights). The zip's
+That makes `dist\PukeFreeSpectator-<date>.zip`. Extract it and run `Install.cmd` (asks for administrator rights). The zip's
 `README.txt` is the user guide; its source is [packaging/README.txt](packaging/README.txt).
 
 ## Where things are

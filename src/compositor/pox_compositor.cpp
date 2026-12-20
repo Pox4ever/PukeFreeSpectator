@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 
+#include "../common/data_dir.h"
 #include "../common/shared.h"
 #include "../viewer/steamvr_source.h"
 
@@ -815,17 +816,11 @@ int FindAndPatchContexts(void** ownTable) {
     return static_cast<int>(total);
 }
 
-// The log goes in %LOCALAPPDATA%\pox-vr-tools with the other logs: an installed copy of this DLL sits in Program
+// The log goes in %LOCALAPPDATA%\PukeFreeSpectator with the other logs: an installed copy of this DLL sits in Program
 // Files, where SteamVR can't write. Set here rather than in DllMain, where shell functions aren't safe to call. If
 // that folder can't be had, the log goes beside the DLL as before.
 void SetUpLog(const std::wstring& besideDll) {
-    std::wstring dir;
-    PWSTR local = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
-        dir = std::wstring(local) + L"\\pox-vr-tools";
-        CoTaskMemFree(local);
-        if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) dir.clear();
-    }
+    const std::wstring dir = pox::DataDir();
     g_logPath = dir.empty() ? besideDll : dir + L"\\pox_compositor.log";
     // Start over past 1 MB, keeping the previous one.
     WIN32_FILE_ATTRIBUTE_DATA a{};

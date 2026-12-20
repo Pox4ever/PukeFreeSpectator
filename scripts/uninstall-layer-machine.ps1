@@ -1,6 +1,6 @@
 # Removes the all-users layer registration and its installed files. Run it as administrator.
 #Requires -RunAsAdministrator
-$target = Join-Path $env:ProgramFiles 'pox-vr-tools'
+$target = Join-Path $env:ProgramFiles 'PukeFreeSpectator'
 $key = 'HKLM:\SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit'
 if (Test-Path $key) {
     foreach ($name in (Get-Item $key).Property) {

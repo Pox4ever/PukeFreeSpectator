@@ -5,7 +5,7 @@
     "library_path": ".\\pox_layer.dll",
     "api_version": "1.0",
     "implementation_version": "1",
-    "description": "Copies a game's eye image to the pox-vr-tools stabilized viewer",
+    "description": "Copies a game's eye image to the PukeFreeSpectator stabilized viewer",
     "functions": {
       "xrNegotiateLoaderApiLayerInterface": "xrNegotiateLoaderApiLayerInterface"
     },

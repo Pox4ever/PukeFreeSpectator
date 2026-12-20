@@ -1,0 +1,690 @@
+// The controls panel: a dark window of cards, switches and one-click choices, drawn here rather than with Windows'
+// own controls. It knows nothing about the viewer: it's given a PanelState to show and reports what was clicked.
+//
+// Drawn with Direct2D in software into a bitmap, never through a swap chain: OBS Game Capture and RivaTuner hook
+// Present, and must only ever find the viewer's own. Sharp at any display scale: the window is per-monitor DPI aware even
+// though the rest of the process isn't. Works from the keyboard too: Tab, Space or Enter, and the arrows on a slider.
+#pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <windowsx.h>
+
+#include <d2d1.h>
+#include <dwmapi.h>
+#include <dwrite.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
+#pragma comment(lib, "dwmapi.lib")
+
+namespace pox {
+
+enum class PanelCmd {
+    None, Preset, EditCopy, DeletePreset, Eye, BothEyes, AlignSeam, UndoVignette, Upright, Symmetric, Gamma, FillEdges,
+    Compositor, ShowOverlays, MirrorFallback, OutputSize, Fullscreen, Slider, BackToDefaults, SavePreset, Closed,
+};
+
+struct PanelState {
+    struct Choice {
+        std::wstring name;
+        std::wstring key;  // its shortcut key, if any
+        bool operator==(const Choice&) const = default;
+    };
+    struct SliderState {
+        std::wstring name, value;
+        float position = 0;  // 0 to 1
+        bool operator==(const SliderState&) const = default;
+    };
+    enum class Light { Waiting, Live, Mirror, Message };
+
+    Light light = Light::Waiting;
+    std::wstring status;
+    std::vector<Choice> presets;
+    int preset = 0;
+    std::wstring presetHint;
+    bool canEditCopy = false, canDelete = false, custom = false;
+    std::vector<SliderState> sliders;  // shown while `custom`
+    int eye = 0;
+    bool bothEyes = false, alignSeam = false, undoVignette = false;
+    bool upright = false, symmetric = false, gamma = false, fillEdges = false;
+    bool compositor = false, showOverlays = false, mirrorFallback = false, fullscreen = false;
+    std::vector<Choice> outputSizes;
+    int outputSize = 0;
+    bool operator==(const PanelState&) const = default;
+};
+
+class ControlPanel {
+public:
+    // What was clicked: a choice's index, a switch's new state (0 or 1) or a slider's index and position (0 to 1).
+    using Handler = std::function<void(PanelCmd cmd, int index, float value)>;
+
+    ~ControlPanel() {
+        if (editFont_) DeleteObject(editFont_);
+        if (editBrush_) DeleteObject(editBrush_);
+        ReleaseBitmap();
+    }
+
+    bool Create(HINSTANCE instance, HWND owner, bool hideFromCapture, int maxNameLength, Handler handler) {
+        handler_ = std::move(handler);
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.GetAddressOf())) ||
+            FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf()))))
+            return false;
+        const auto format = [&](float size, DWRITE_FONT_WEIGHT weight, Microsoft::WRL::ComPtr<IDWriteTextFormat>& out) {
+            if (FAILED(dwrite_->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &out))) return false;
+            out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            Microsoft::WRL::ComPtr<IDWriteInlineObject> dots;
+            const DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            if (SUCCEEDED(dwrite_->CreateEllipsisTrimmingSign(out.Get(), &dots))) out->SetTrimming(&trim, dots.Get());
+            return true;
+        };
+        if (!format(13, DWRITE_FONT_WEIGHT_NORMAL, body_) || !format(13, DWRITE_FONT_WEIGHT_SEMI_BOLD, strong_) ||
+            !format(11.5f, DWRITE_FONT_WEIGHT_NORMAL, small_) || !format(12, DWRITE_FONT_WEIGHT_SEMI_BOLD, heading_) ||
+            !format(10.5f, DWRITE_FONT_WEIGHT_NORMAL, keycap_))
+            return false;
+
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = &ControlPanel::Proc;
+        wc.hInstance = instance;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"PoxVrControls";
+        RegisterClassW(&wc);
+        const RealPixels real;
+        hwnd_ = CreateWindowExW(kExStyle, wc.lpszClassName, L"PukeFreeSpectator controls", kStyle, 0, 0, 100, 100, owner, nullptr, instance, this);
+        if (hwnd_) {
+            // A dark title bar in the panel's own colour (Windows 11; Windows 10 just gets the dark one).
+            const BOOL dark = TRUE;
+            const COLORREF caption = ToColorref(kBack), captionText = ToColorref(kMuted);
+            DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+            DwmSetWindowAttribute(hwnd_, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
+            DwmSetWindowAttribute(hwnd_, 36 /* DWMWA_TEXT_COLOR */, &captionText, sizeof(captionText));
+            if (hideFromCapture) SetWindowDisplayAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE);
+            edit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd_, nullptr, instance, nullptr);
+            SendMessageW(edit_, EM_SETLIMITTEXT, maxNameLength, 0);
+            SetWindowLongPtrW(edit_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            editProc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(edit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&ControlPanel::EditProc)));
+            editBrush_ = CreateSolidBrush(ToColorref(kControl));
+            // Beside the viewer, or at the screen's right edge if there's no room there.
+            RECT o{};
+            GetWindowRect(owner, &o);
+            MONITORINFO mi{sizeof(mi)};
+            GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mi);
+            SetWindowPos(hwnd_, nullptr, o.right + 8, o.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            dpi_ = static_cast<float>(GetDpiForWindow(hwnd_));
+            const int width = OuterSize(Px(kWidth), 0).cx;
+            if (o.right + 8 + width > mi.rcWork.right)
+                SetWindowPos(hwnd_, nullptr, std::max(mi.rcWork.left, mi.rcWork.right - width - 8), std::max(o.top, mi.rcWork.top), 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            dpi_ = static_cast<float>(GetDpiForWindow(hwnd_));
+            MakeEditFont();
+        }
+        return hwnd_ != nullptr;
+    }
+
+    HWND hwnd() const { return hwnd_; }
+    bool Owns(HWND h) const { return hwnd_ && (h == hwnd_ || IsChild(hwnd_, h)); }
+    bool IsNameBox(HWND h) const { return edit_ && h == edit_; }
+    bool Visible() const { return hwnd_ && IsWindowVisible(hwnd_); }
+    void Show(bool on) {
+        if (hwnd_) ShowWindow(hwnd_, on ? SW_SHOWNOACTIVATE : SW_HIDE);
+    }
+
+    std::wstring Name() const {
+        wchar_t text[256] = {};
+        GetWindowTextW(edit_, text, 256);
+        return text;
+    }
+    void ClearName() { SetWindowTextW(edit_, L""); }
+    // Enter, Esc and Tab in the name box. True if the key was used.
+    bool OnNameKey(WPARAM key) {
+        if (key == VK_RETURN) handler_(PanelCmd::SavePreset, 0, 0);
+        else if (key == VK_ESCAPE) SetFocus(hwnd_);
+        else if (key == VK_TAB) {
+            SetFocus(hwnd_);
+            focus_ = {PanelCmd::SavePreset, 0};
+            keyboard_ = true;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else return false;
+        return true;
+    }
+
+    void Set(PanelState state) {
+        if (!hwnd_ || (shown_ && state == state_)) return;
+        const RealPixels real;
+        state_ = std::move(state);
+        Arrange();
+        if (!shown_) {
+            for (const Item& i : items_)
+                if (i.kind == Kind::Switch) slide_[i.cmd] = i.on ? 1.0f : 0.0f;  // no animation the first time
+            shown_ = true;
+        }
+        for (const Item& i : items_)
+            if (i.kind == Kind::Switch && slide_[i.cmd] != (i.on ? 1.0f : 0.0f)) SetTimer(hwnd_, kSlideTimer, 15, nullptr);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+private:
+    static constexpr float kWidth = 344, kMargin = 12, kPad = 12, kGap = 10, kRow = 33, kChip = 31;
+    static constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, kExStyle = WS_EX_DLGMODALFRAME;
+    static constexpr UINT_PTR kSlideTimer = 1;
+    static constexpr UINT kTestFindItem = WM_APP + 41;  // tests: where is item (cmd | index << 8)? Answers in client pixels.
+    static constexpr UINT32 kBack = 0x121418, kCard = 0x1B1E25, kControl = 0x272B34, kHover = 0x323743, kText = 0xE9EBEF, kMuted = 0x9AA2B0,
+                            kFaint = 0x6B7383, kAccent = 0x5FE3A1, kOnAccent = 0x0B2417, kAmber = 0xF2B84B, kDanger = 0xF58A8C;
+
+    // Calls about this window must be made in real pixels. Windows does that by itself while handling its messages, but the
+    // viewer also calls in from its own code, which runs DPI-unaware, where every position would be scaled twice.
+    struct RealPixels {
+        DPI_AWARENESS_CONTEXT before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        RealPixels() = default;
+        RealPixels(const RealPixels&) = delete;
+        ~RealPixels() { SetThreadDpiAwarenessContext(before); }
+    };
+
+    enum class Kind { Card, Heading, Text, Status, Chip, Switch, Button, Slider, NameBox };
+    struct Item {
+        Kind kind;
+        D2D1_RECT_F r{};
+        PanelCmd cmd = PanelCmd::None;
+        int index = 0;
+        std::wstring label, key;
+        bool on = false, enabled = true;
+    };
+    using Id = std::pair<PanelCmd, int>;
+
+    static COLORREF ToColorref(UINT32 rgb) { return RGB(rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255); }
+    static D2D1_COLOR_F Mix(UINT32 a, UINT32 b, float t) {
+        const auto part = [&](int shift) { return ((a >> shift & 255) * (1 - t) + (b >> shift & 255) * t) / 255.0f; };
+        return {part(16), part(8), part(0), 1};
+    }
+    int Px(float dip) const { return static_cast<int>(std::lround(dip * dpi_ / 96)); }
+    SIZE OuterSize(int w, int h) const {
+        RECT r{0, 0, w, h};
+        AdjustWindowRectExForDpi(&r, kStyle, FALSE, kExStyle, static_cast<UINT>(dpi_));
+        return {r.right - r.left, r.bottom - r.top};
+    }
+
+    // Lays out every item for the current state, then sizes the window to fit, or to the screen with scrolling.
+    void Arrange() {
+        items_.clear();
+        const float left = kMargin, right = kWidth - kMargin, in = left + kPad, inRight = right - kPad;
+        float y = 8;
+        size_t card = 0;
+        const auto open = [&](const wchar_t* title, const wchar_t* key = L"") {
+            card = items_.size();
+            items_.push_back({Kind::Card, {left, y, right, y}});
+            y += 10;
+            if (title) {
+                items_.push_back({Kind::Heading, {in, y, inRight, y + 18}, PanelCmd::None, 0, title, key});
+                y += 25;
+            }
+        };
+        const auto close = [&](float bottom) {
+            y += bottom;
+            items_[card].r.bottom = y;
+            y += kGap;
+        };
+        const auto choices = [&](const std::vector<PanelState::Choice>& list, int selected, PanelCmd cmd, int columns) {
+            const float gap = 6, w = (inRight - in - gap * (columns - 1)) / columns;
+            for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+                const float x = in + (i % columns) * (w + gap), top = y + (i / columns) * (kChip + gap);
+                items_.push_back({Kind::Chip, {x, top, x + w, top + kChip}, cmd, i, list[i].name, list[i].key, i == selected});
+            }
+            y += (static_cast<int>(list.size()) + columns - 1) / columns * (kChip + gap) - gap;
+        };
+        const auto toggle = [&](const wchar_t* label, const wchar_t* key, PanelCmd cmd, bool on, bool enabled = true) {
+            items_.push_back({Kind::Switch, {in, y, inRight, y + kRow}, cmd, 0, label, key, on, enabled});
+            y += kRow;
+        };
+        const auto button = [&](const wchar_t* label, PanelCmd cmd, float x0, float x1, float h) {
+            items_.push_back({Kind::Button, {x0, y, x1, y + h}, cmd, 0, label});
+        };
+
+        open(nullptr);
+        items_.push_back({Kind::Status, {in, y, inRight - 92, y + 28}, PanelCmd::None, 0, state_.status});
+        button(state_.fullscreen ? L"Window" : L"Fullscreen", PanelCmd::Fullscreen, inRight - 84, inRight, 28);
+        y += 28;
+        close(10);
+
+        open(L"Stabilization");
+        choices(state_.presets, state_.preset, PanelCmd::Preset, 3);
+        y += 8;
+        float x = inRight;
+        if (state_.canEditCopy) button(L"Edit a copy", PanelCmd::EditCopy, x - 82, x, 26), x -= 88;
+        if (state_.canDelete) button(L"Delete", PanelCmd::DeletePreset, x - 56, x, 26), x -= 62;
+        items_.push_back({Kind::Text, {in, y, x - 4, y + 26}, PanelCmd::None, 0, state_.presetHint});
+        y += 26;
+        if (state_.custom) {
+            y += 6;
+            for (int i = 0; i < static_cast<int>(state_.sliders.size()); ++i) {
+                items_.push_back({Kind::Slider, {in, y, inRight, y + 46}, PanelCmd::Slider, i, state_.sliders[i].name});
+                y += 50;
+            }
+            y += 4;
+            items_.push_back({Kind::NameBox, {in, y, inRight - 84 - 96, y + 28}});
+            button(L"Save preset", PanelCmd::SavePreset, inRight - 84 - 90, inRight - 84 - 6, 28);
+            button(L"Defaults", PanelCmd::BackToDefaults, inRight - 78, inRight, 28);
+            y += 28;
+        }
+        y += 4;
+        toggle(L"Keep the horizon level", L"U", PanelCmd::Upright, state_.upright);
+        close(4);
+
+        open(L"Eyes", L"E");
+        choices({{L"Left eye is main", L""}, {L"Right eye is main", L""}}, state_.eye, PanelCmd::Eye, 2);
+        y += 4;
+        toggle(L"Other eye fills the side", L"D", PanelCmd::BothEyes, state_.bothEyes);
+        toggle(L"Line up the eyes at the join", L"", PanelCmd::AlignSeam, state_.alignSeam, state_.bothEyes);
+        toggle(L"Undo the game's edge darkening", L"", PanelCmd::UndoVignette, state_.undoVignette, state_.bothEyes);
+        close(4);
+
+        open(L"Picture");
+        y -= 4;
+        toggle(L"Symmetric view", L"S", PanelCmd::Symmetric, state_.symmetric);
+        toggle(L"Blur-fill the black edges", L"B", PanelCmd::FillEdges, state_.fillEdges);
+        toggle(L"Gamma fix (too dark or washed out)", L"G", PanelCmd::Gamma, state_.gamma);
+        y += 4;
+        items_.push_back({Kind::Text, {in, y, inRight, y + 18}, PanelCmd::None, 0, L"Output size (a fixed one gives OBS a steady picture)"});
+        y += 22;
+        choices(state_.outputSizes, state_.outputSize, PanelCmd::OutputSize, static_cast<int>(std::max<size_t>(1, state_.outputSizes.size())));
+        close(12);
+
+        open(L"Capture");
+        y -= 4;
+        toggle(L"Capture any game through SteamVR", L"C", PanelCmd::Compositor, state_.compositor);
+        toggle(L"Show overlays (SteamVR's mirror)", L"V", PanelCmd::ShowOverlays, state_.showOverlays);
+        toggle(L"Use the mirror if nothing else works", L"M", PanelCmd::MirrorFallback, state_.mirrorFallback);
+        close(4);
+        content_ = y;
+
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi);
+        const int chrome = OuterSize(0, 0).cy;
+        int room = mi.rcWork.bottom - mi.rcWork.top - chrome;
+        wchar_t screenHeight[8] = {};  // tests: pretend the screen is this many pixels high
+        if (GetEnvironmentVariableW(L"POX_VIEWER_TEST_SCREEN_HEIGHT", screenHeight, 8) > 0) room = std::min(room, _wtoi(screenHeight) - chrome);
+        const int height = std::min(Px(content_), room);
+        view_ = height * 96 / dpi_;
+        scroll_ = std::clamp(scroll_, 0.0f, std::max(0.0f, content_ - view_));
+        const SIZE outer = OuterSize(Px(kWidth), height);
+        RECT now{};
+        GetWindowRect(hwnd_, &now);
+        // Keep it on the screen when it grows.
+        const LONG top = std::clamp(now.top, mi.rcWork.top, std::max(mi.rcWork.top, mi.rcWork.bottom - outer.cy));
+        if (now.right - now.left != outer.cx || now.bottom - now.top != outer.cy || top != now.top)
+            SetWindowPos(hwnd_, nullptr, now.left, top, outer.cx, outer.cy, SWP_NOZORDER | SWP_NOACTIVATE);
+        PlaceNameBox();
+    }
+
+    void PlaceNameBox() {
+        const Item* box = nullptr;
+        for (const Item& i : items_)
+            if (i.kind == Kind::NameBox) box = &i;
+        if (!box) {
+            if (GetFocus() == edit_) SetFocus(hwnd_);
+            ShowWindow(edit_, SW_HIDE);
+            return;
+        }
+        const int h = Px(17);
+        const int top = Px((box->r.top + box->r.bottom) / 2 - scroll_) - h / 2;
+        SetWindowPos(edit_, nullptr, Px(box->r.left + 8), top, Px(box->r.right - box->r.left - 16), h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    void MakeEditFont() {
+        if (editFont_) DeleteObject(editFont_);
+        editFont_ = CreateFontW(-Px(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(editFont_), TRUE);
+    }
+
+    static bool Clickable(const Item& i) { return i.cmd != PanelCmd::None && i.enabled; }
+    const Item* Find(Id id) const {
+        for (const Item& i : items_)
+            if (i.cmd != PanelCmd::None && Id(i.cmd, i.index) == id) return &i;
+        return nullptr;
+    }
+    Id HitTest(int px, int py) const {
+        const float x = px * 96 / dpi_, y = py * 96 / dpi_ + scroll_;
+        for (const Item& i : items_)
+            if (Clickable(i) && x >= i.r.left && x < i.r.right && y >= i.r.top && y < i.r.bottom) return {i.cmd, i.index};
+        return {PanelCmd::None, 0};
+    }
+    void Activate(const Item& i) {
+        // Copied first: the handler changes the state, and with it the items.
+        const PanelCmd cmd = i.cmd;
+        const int index = i.kind == Kind::Switch ? !i.on : i.index;
+        if (i.kind != Kind::Slider) handler_(cmd, index, 0);
+    }
+    void DragSlider(int px) {
+        const Item* i = Find(pressed_);
+        if (!i) return;
+        const float x = px * 96 / dpi_, inset = 8;
+        handler_(PanelCmd::Slider, i->index, std::clamp((x - i->r.left - inset) / (i->r.right - i->r.left - 2 * inset), 0.0f, 1.0f));
+    }
+    void ScrollTo(float to) {
+        to = std::clamp(to, 0.0f, std::max(0.0f, content_ - view_));
+        if (to == scroll_) return;
+        scroll_ = to;
+        PlaceNameBox();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    void MoveFocus(int step) {
+        std::vector<const Item*> stops;
+        for (const Item& i : items_)
+            if (Clickable(i)) stops.push_back(&i);
+        if (stops.empty()) return;
+        int at = step > 0 ? -1 : static_cast<int>(stops.size());
+        for (int i = 0; i < static_cast<int>(stops.size()); ++i)
+            if (Id(stops[i]->cmd, stops[i]->index) == focus_) at = i;
+        at = (at + step + static_cast<int>(stops.size())) % static_cast<int>(stops.size());
+        focus_ = {stops[at]->cmd, stops[at]->index};
+        keyboard_ = true;
+        if (stops[at]->r.top - 12 < scroll_) ScrollTo(stops[at]->r.top - 12);
+        if (stops[at]->r.bottom + 12 > scroll_ + view_) ScrollTo(stops[at]->r.bottom + 12 - view_);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    // ---- Drawing ----
+
+    void ReleaseBitmap() {
+        if (memory_) DeleteDC(memory_);
+        if (bitmap_) DeleteObject(bitmap_);
+        memory_ = nullptr;
+        bitmap_ = nullptr;
+    }
+    void Paint() {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd_, &ps);
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        if (client.right > 0 && client.bottom > 0) {
+            if (!bitmap_ || bitmapSize_.cx != client.right || bitmapSize_.cy != client.bottom) {
+                ReleaseBitmap();
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+                bi.bmiHeader.biWidth = client.right;
+                bi.bmiHeader.biHeight = -client.bottom;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                void* bits = nullptr;
+                memory_ = CreateCompatibleDC(dc);
+                bitmap_ = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                SelectObject(memory_, bitmap_);
+                bitmapSize_ = {client.right, client.bottom};
+            }
+            if (!target_) {
+                const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+                if (SUCCEEDED(d2d_->CreateDCRenderTarget(&props, &target_))) target_->CreateSolidColorBrush(D2D1::ColorF(0), brush_.ReleaseAndGetAddressOf());
+            }
+            if (target_ && brush_ && SUCCEEDED(target_->BindDC(memory_, &client))) {
+                target_->SetDpi(dpi_, dpi_);
+                target_->BeginDraw();
+                Draw();
+                if (target_->EndDraw() == D2DERR_RECREATE_TARGET) target_.Reset();
+            }
+            BitBlt(dc, 0, 0, client.right, client.bottom, memory_, 0, 0, SRCCOPY);
+        }
+        EndPaint(hwnd_, &ps);
+    }
+
+    void Fill(const D2D1_RECT_F& r, float radius, const D2D1_COLOR_F& c) {
+        brush_->SetColor(c);
+        target_->FillRoundedRectangle({r, radius, radius}, brush_.Get());
+    }
+    void Fill(const D2D1_RECT_F& r, float radius, UINT32 rgb) { Fill(r, radius, Mix(rgb, rgb, 0)); }
+    void Text(const std::wstring& s, IDWriteTextFormat* format, const D2D1_RECT_F& r, UINT32 rgb, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
+        if (r.right <= r.left) return;
+        format->SetTextAlignment(align);
+        brush_->SetColor(Mix(rgb, rgb, 0));
+        target_->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), format, r, brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    void Circle(float x, float y, float radius, const D2D1_COLOR_F& c) {
+        brush_->SetColor(c);
+        target_->FillEllipse({{x, y}, radius, radius}, brush_.Get());
+    }
+
+    void KeyCap(const std::wstring& key, const D2D1_RECT_F& r) {
+        Fill(r, 4, kControl);
+        Text(key, keycap_.Get(), r, kMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    void Draw() {
+        target_->Clear(Mix(kBack, kBack, 0));
+        target_->SetTransform(D2D1::Matrix3x2F::Translation(0, -std::round(scroll_ * dpi_ / 96) * 96 / dpi_));
+        for (const Item& i : items_) {
+            const bool hover = Id(i.cmd, i.index) == hover_ && Clickable(i);
+            const bool down = hover && pressed_ == hover_;
+            const float mid = (i.r.top + i.r.bottom) / 2;
+            switch (i.kind) {
+                case Kind::Card: Fill(i.r, 10, kCard); break;
+                case Kind::Heading:
+                    Text(i.label, heading_.Get(), i.r, kMuted);
+                    if (!i.key.empty()) KeyCap(i.key, {i.r.right - 18, i.r.top, i.r.right, i.r.bottom});
+                    break;
+                case Kind::Text: Text(i.label, small_.Get(), i.r, kMuted); break;
+                case Kind::Status: {
+                    const UINT32 colour = state_.light == PanelState::Light::Live ? kAccent : state_.light == PanelState::Light::Message ? kText : kAmber;
+                    Circle(i.r.left + 6, mid, 8, [&] { auto c = Mix(kCard, colour, 0.28f); return c; }());
+                    Circle(i.r.left + 6, mid, 4, Mix(colour, colour, 0));
+                    Text(i.label, state_.light == PanelState::Light::Message ? body_.Get() : strong_.Get(), {i.r.left + 22, i.r.top, i.r.right, i.r.bottom}, kText);
+                    break;
+                }
+                case Kind::Chip: {
+                    Fill(i.r, 7, i.on ? Mix(kAccent, 0xFFFFFF, hover ? 0.15f : 0) : Mix(down ? kAccent : hover ? kHover : kControl, kControl, down ? 0.75f : 0));
+                    // With a key, the name is centred in what's left of it.
+                    D2D1_RECT_F r{i.r.left + 6, i.r.top, i.r.right - 6, i.r.bottom};
+                    if (!i.key.empty()) {
+                        Text(i.key, keycap_.Get(), {i.r.right - 18, i.r.top, i.r.right - 8, i.r.bottom}, i.on ? 0x2B6B4B : kFaint, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                        r.right -= 10;
+                        r.left += 4;
+                    }
+                    Text(i.label, i.on ? strong_.Get() : body_.Get(), r, i.on ? kOnAccent : kText, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    break;
+                }
+                case Kind::Switch: {
+                    const float t = slide_[i.cmd], dim = i.enabled ? 0.0f : 0.6f;
+                    const D2D1_RECT_F track{i.r.right - 36, mid - 10, i.r.right, mid + 10};
+                    D2D1_COLOR_F on = Mix(hover ? 0x3D4453 : 0x353B48, kAccent, t);
+                    const D2D1_COLOR_F card = Mix(kCard, kCard, 0);
+                    const auto faded = [&](D2D1_COLOR_F c) { return D2D1_COLOR_F{c.r + (card.r - c.r) * dim, c.g + (card.g - c.g) * dim, c.b + (card.b - c.b) * dim, 1}; };
+                    Fill(track, 10, faded(on));
+                    Circle(track.left + 10 + 16 * t, mid, down ? 6.2f : 7, faded(Mix(0xC5CAD4, kOnAccent, t)));
+                    if (!i.key.empty()) KeyCap(i.key, {track.left - 30, mid - 9, track.left - 12, mid + 9});
+                    Text(i.label, body_.Get(), {i.r.left, i.r.top, track.left - (i.key.empty() ? 8.0f : 36.0f), i.r.bottom}, !i.enabled ? kFaint : kText);
+                    break;
+                }
+                case Kind::Button: {
+                    Fill(i.r, 7, down ? kControl : hover ? kHover : kControl);
+                    Text(i.label, small_.Get(), {i.r.left + 4, i.r.top, i.r.right - 4, i.r.bottom}, i.cmd == PanelCmd::DeletePreset ? kDanger : kText, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    break;
+                }
+                case Kind::Slider: {
+                    if (i.index >= static_cast<int>(state_.sliders.size())) break;
+                    const PanelState::SliderState& s = state_.sliders[i.index];
+                    const bool active = hover || pressed_ == Id(i.cmd, i.index);
+                    const D2D1_RECT_F line{i.r.left, i.r.top, i.r.right, i.r.top + 22};
+                    Text(s.name, body_.Get(), {line.left, line.top, line.right - 60, line.bottom}, kText);
+                    Text(s.value, strong_.Get(), {line.right - 60, line.top, line.right, line.bottom}, kText, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    const float ty = i.r.top + 33, x0 = i.r.left + 8, x1 = i.r.right - 8, at = x0 + (x1 - x0) * s.position;
+                    Fill({i.r.left, ty - 2, i.r.right, ty + 2}, 2, 0x353B48);
+                    Fill({i.r.left, ty - 2, at, ty + 2}, 2, kAccent);
+                    if (active) Circle(at, ty, 11, Mix(kCard, kAccent, 0.25f));
+                    Circle(at, ty, 7, Mix(kAccent, 0xFFFFFF, active ? 0.2f : 0));
+                    break;
+                }
+                case Kind::NameBox: Fill(i.r, 7, kControl); break;
+            }
+            if (keyboard_ && Clickable(i) && Id(i.cmd, i.index) == focus_ && GetFocus() == hwnd_) {
+                brush_->SetColor(Mix(kText, kText, 0));
+                target_->DrawRoundedRectangle({{i.r.left - 3, i.r.top - 1.5f, i.r.right + 3, i.r.bottom + 1.5f}, 8, 8}, brush_.Get(), 1.5f);
+            }
+        }
+        target_->SetTransform(D2D1::Matrix3x2F::Identity());
+        if (content_ > view_ + 1) {  // a thin marker of where this is in the whole panel
+            const float h = view_ * view_ / content_, top = (view_ - h) * scroll_ / (content_ - view_);
+            Fill({kWidth - 6, top + 3, kWidth - 3, top + h - 3}, 1.5f, 0x4A5160);
+        }
+    }
+
+    void StepSlides() {
+        bool moving = false;
+        for (const Item& i : items_) {
+            if (i.kind != Kind::Switch) continue;
+            float& t = slide_[i.cmd];
+            const float to = i.on ? 1.0f : 0.0f;
+            t += (to - t) * 0.35f;
+            if (std::fabs(to - t) < 0.02f) t = to;
+            else moving = true;
+        }
+        if (!moving) KillTimer(hwnd_, kSlideTimer);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    LRESULT Handle(UINT msg, WPARAM wp, LPARAM lp) {
+        switch (msg) {
+            case WM_ERASEBKGND: return 1;
+            case WM_PAINT: Paint(); return 0;
+            case WM_TIMER:
+                if (wp == kSlideTimer) StepSlides();
+                return 0;
+            case WM_MOUSEMOVE: {
+                if (pressed_.first == PanelCmd::Slider) {
+                    DragSlider(GET_X_LPARAM(lp));
+                    return 0;
+                }
+                const Id over = HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                if (over != hover_) {
+                    hover_ = over;
+                    TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, hwnd_, 0};
+                    TrackMouseEvent(&t);
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+            case WM_MOUSELEAVE:
+                hover_ = {PanelCmd::None, 0};
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            case WM_SETCURSOR:
+                if (reinterpret_cast<HWND>(wp) == hwnd_ && LOWORD(lp) == HTCLIENT) {
+                    SetCursor(LoadCursorW(nullptr, hover_.first != PanelCmd::None ? IDC_HAND : IDC_ARROW));
+                    return TRUE;
+                }
+                break;
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONDBLCLK:
+                SetFocus(hwnd_);
+                keyboard_ = false;
+                hover_ = pressed_ = focus_ = HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                if (pressed_.first != PanelCmd::None) SetCapture(hwnd_);
+                if (pressed_.first == PanelCmd::Slider) DragSlider(GET_X_LPARAM(lp));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            case WM_LBUTTONUP: {
+                const Id was = pressed_;
+                pressed_ = {PanelCmd::None, 0};
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                if (was.first != PanelCmd::None && was == HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)))
+                    if (const Item* i = Find(was)) Activate(*i);
+                return 0;
+            }
+            case WM_CAPTURECHANGED:
+                pressed_ = {PanelCmd::None, 0};
+                return 0;
+            case WM_MOUSEWHEEL: ScrollTo(scroll_ - GET_WHEEL_DELTA_WPARAM(wp) * 0.5f); return 0;
+            case WM_KEYDOWN: {
+                const Item* i = Find(focus_);
+                if (wp == VK_TAB) MoveFocus(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+                else if ((wp == VK_SPACE || wp == VK_RETURN) && i && Clickable(*i)) keyboard_ = true, Activate(*i);
+                else if ((wp == VK_LEFT || wp == VK_RIGHT) && i && i->kind == Kind::Slider && i->index < static_cast<int>(state_.sliders.size()))
+                    handler_(PanelCmd::Slider, i->index, std::clamp(state_.sliders[i->index].position + (wp == VK_LEFT ? -0.01f : 0.01f), 0.0f, 1.0f));
+                else if (wp == VK_DOWN || wp == VK_UP) ScrollTo(scroll_ + (wp == VK_UP ? -40.0f : 40.0f));
+                return 0;
+            }
+            case WM_SETFOCUS:
+            case WM_KILLFOCUS: InvalidateRect(hwnd_, nullptr, FALSE); return 0;
+            case WM_CTLCOLOREDIT:
+                SetTextColor(reinterpret_cast<HDC>(wp), ToColorref(kText));
+                SetBkColor(reinterpret_cast<HDC>(wp), ToColorref(kControl));
+                return reinterpret_cast<LRESULT>(editBrush_);
+            case WM_DPICHANGED: {
+                dpi_ = static_cast<float>(HIWORD(wp));
+                const RECT* r = reinterpret_cast<const RECT*>(lp);
+                SetWindowPos(hwnd_, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+                MakeEditFont();
+                if (shown_) Arrange();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            case WM_CLOSE:
+                Show(false);
+                handler_(PanelCmd::Closed, 0, 0);
+                return 0;
+            case kTestFindItem:
+                if (const Item* i = Find({static_cast<PanelCmd>(wp & 255), static_cast<int>(wp >> 8)}))
+                    return MAKELRESULT(Px((i->r.left + i->r.right) / 2), Px((i->r.top + i->r.bottom) / 2 - scroll_));
+                return -1;
+        }
+        return DefWindowProcW(hwnd_, msg, wp, lp);
+    }
+    // The name box, with "Preset name" in it while it's empty.
+    static LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<ControlPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        const LRESULT result = CallWindowProcW(self->editProc_, hwnd, msg, wp, lp);
+        if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_SETTEXT) InvalidateRect(hwnd, nullptr, TRUE);
+        if (msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 && GetFocus() != hwnd) {
+            HDC dc = GetDC(hwnd);
+            const HGDIOBJ font = SelectObject(dc, self->editFont_);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, ToColorref(kMuted));
+            RECT r{};
+            GetClientRect(hwnd, &r);
+            DrawTextW(dc, L"Preset name", -1, &r, DT_SINGLELINE | DT_LEFT | DT_TOP);
+            SelectObject(dc, font);
+            ReleaseDC(hwnd, dc);
+        }
+        return result;
+    }
+    static LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_NCCREATE) {
+            auto* self = static_cast<ControlPanel*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+            self->hwnd_ = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        }
+        auto* self = reinterpret_cast<ControlPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        return self ? self->Handle(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    Handler handler_;
+    HWND hwnd_ = nullptr, edit_ = nullptr;
+    HFONT editFont_ = nullptr;
+    WNDPROC editProc_ = nullptr;
+    HBRUSH editBrush_ = nullptr;
+    float dpi_ = 96;
+    PanelState state_;
+    bool shown_ = false;
+    std::vector<Item> items_;
+    float content_ = 0, view_ = 0, scroll_ = 0;  // the whole panel's height, the visible part's, and where that starts
+    std::map<PanelCmd, float> slide_;            // each switch's knob, 0 off to 1 on
+    Id hover_{PanelCmd::None, 0}, pressed_{PanelCmd::None, 0}, focus_{PanelCmd::None, 0};
+    bool keyboard_ = false;  // show the focus ring only once the keyboard is used
+    HDC memory_ = nullptr;
+    HBITMAP bitmap_ = nullptr;
+    SIZE bitmapSize_{};
+    Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
+    Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> body_, strong_, small_, heading_, keycap_;
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> target_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+};
+
+}  // namespace pox

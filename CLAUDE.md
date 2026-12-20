@@ -1,4 +1,4 @@
-# PukeFreeSpectator (working name: pox-vr-tools)
+# PukeFreeSpectator
 
 A stabilized, overlay-free desktop view of a VR game, like OculusMirror's Image Stabilization but for any SteamVR game.
 It has to be automatic: no per-game setup, overlays hidden. Developed on a Quest 3 through Virtual Desktop and SteamVR.
@@ -26,6 +26,10 @@ says which one is sending.
 `build.cmd` builds everything. It works while the viewer or SteamVR runs (it renames locked files aside), but a running
 program keeps its old copy until restarted. Then run the three tests listed in README.md.
 
+The controls panel is `src/viewer/panel.h`, drawn with Direct2D in software so that OBS and RTSS can't hook it. After
+changing it, also run `tests/test_panel.ps1` and look at the pictures it takes. The panel is per-monitor DPI aware in a
+process that otherwise isn't, so calls about its window need the `RealPixels` guard.
+
 What must be refreshed after a change:
 
 - **Viewer:** restart it. `build\pox_viewer.exe` loads the DLL from its own folder, so use the `build` copy while
@@ -37,9 +41,17 @@ What must be refreshed after a change:
 
 `tools\make_package.ps1` builds the installable zip from `build`.
 
+## Names
+
+The project was called `pox-vr-tools` until 2026-12-20. Files (`pox_viewer.exe`, `pox_layer.dll`), the window classes and the
+shared memory names still start with `pox`: OBS sources and already installed copies find the viewer by them, so leave
+them. `src/common/data_dir.h` copies settings over from the old folder the first time; the installers remove the layer's old
+registration, since two would load it twice. A layer installed before the rename still reads and logs in
+`%LOCALAPPDATA%\pox-vr-tools`.
+
 ## Logs
 
-In `%LOCALAPPDATA%\pox-vr-tools`: `pox_compositor.log`, `layer.log`, `capture_driver.log`, `viewer.ini`. SteamVR's are in
+In `%LOCALAPPDATA%\PukeFreeSpectator`: `pox_compositor.log`, `layer.log`, `capture_driver.log`, `viewer.ini`. SteamVR's are in
 `<Steam>\logs` (`vrcompositor.txt`, `vrserver.txt`).
 
 The Claude desktop app can see a private copy of `%LOCALAPPDATA%` and `HKCU`. If a log looks missing or stale, read it by
@@ -105,7 +117,7 @@ The first missing log line says where it stops:
   administrator (the viewer then needs it too)?
 - **`context search`: 0 found:** the compositor's context isn't recognized (`FindAndPatchContexts`).
 - **No `eyes identified`:** no 400-byte buffer matched. Create
-  `%LOCALAPPDATA%\pox-vr-tools\pox_compositor_trace.txt` (beside the log), restart SteamVR and look for `REJECT` lines.
+  `%LOCALAPPDATA%\PukeFreeSpectator\pox_compositor_trace.txt` (beside the log), restart SteamVR and look for `REJECT` lines.
   None at all means the size differs: log the sizes of all `WRITE_DISCARD` buffers written twice per frame, and look for
   one holding a rotation matrix.
 - **No `eye N now uses images`:** the pictures are bound differently. Put `binds` in that trace file to log every place a

@@ -1,7 +1,7 @@
 <#
-Removes pox-vr-tools: the OpenXR layer registration, the capture driver registration (if it was set up), the
-shortcuts, the Settings > Apps entry and C:\Program Files\pox-vr-tools. Settings and logs in
-%LOCALAPPDATA%\pox-vr-tools are kept. Run through Uninstall.cmd (or from Settings > Apps), as administrator.
+Removes PukeFreeSpectator: the OpenXR layer registration, the capture driver registration (if it was set up), the
+shortcuts, the Settings > Apps entry and C:\Program Files\PukeFreeSpectator. Settings and logs in
+%LOCALAPPDATA%\PukeFreeSpectator are kept. Run through Uninstall.cmd (or from Settings > Apps), as administrator.
 #>
 # Started without administrator rights (from Uninstall.cmd): ask Windows for them and run again.
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -15,7 +15,7 @@ function Pause-End { Write-Host ''; Read-Host 'Press Enter to close' | Out-Null 
 try {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if (-not $admin) { throw 'Run Uninstall.cmd: it needs administrator rights.' }
-    $target = Join-Path $env:ProgramFiles 'pox-vr-tools'
+    $target = Join-Path $env:ProgramFiles 'PukeFreeSpectator'
 
     $viewer = Get-Process pox_viewer -ErrorAction SilentlyContinue
     if ($viewer) { Write-Host 'Closing the running viewer...'; $viewer | Stop-Process -Force; Start-Sleep -Milliseconds 500 }
@@ -36,10 +36,10 @@ try {
             if ($name -like '*XR_APILAYER_POX_stabilizer.json') { Remove-ItemProperty -Path $key -Name $name; Write-Host 'OpenXR layer unregistered.' }
         }
     }
-    foreach ($lnk in (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\pox-vr-tools.lnk'), (Join-Path $env:PUBLIC 'Desktop\pox-vr-tools.lnk')) {
+    foreach ($lnk in (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\PukeFreeSpectator.lnk'), (Join-Path $env:PUBLIC 'Desktop\PukeFreeSpectator.lnk')) {
         if (Test-Path $lnk) { Remove-Item $lnk -Force }
     }
-    $apps = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\pox-vr-tools'
+    $apps = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PukeFreeSpectator'
     if (Test-Path $apps) { Remove-Item $apps -Recurse -Force }
 
     if (Test-Path $target) {
@@ -53,7 +53,7 @@ try {
         }
     }
     Write-Host ''
-    Write-Host 'pox-vr-tools is uninstalled. Your settings and logs stay in %LOCALAPPDATA%\pox-vr-tools; delete that folder too if you like.' -ForegroundColor Green
+    Write-Host 'PukeFreeSpectator is uninstalled. Your settings and logs stay in %LOCALAPPDATA%\PukeFreeSpectator; delete that folder too if you like.' -ForegroundColor Green
 } catch {
     Write-Host ''
     Write-Host "Uninstall failed: $($_.Exception.Message)" -ForegroundColor Red

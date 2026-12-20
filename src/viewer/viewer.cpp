@@ -10,22 +10,24 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include <commctrl.h>
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <shlobj.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
 
+#include "../common/data_dir.h"
 #include "../common/process_name.h"
 #include "../common/shared.h"
 #include "../common/stabilizer.h"
 #include "../compositor/load_into_compositor.h"
 #include "capture_reader.h"
+#include "panel.h"
 #include "rtss_guard.h"
 #include "steamvr_source.h"
 #include "warp_renderer.h"
@@ -45,41 +47,13 @@ struct OutputSize {
     UINT width, height;
 };
 // A fixed size gives OBS a constant picture, whatever size the window is.
-constexpr OutputSize kOutputSizes[] = {{L"Match the window", 0, 0}, {L"1280 x 720", 1280, 720}, {L"1920 x 1080", 1920, 1080}, {L"2560 x 1440", 2560, 1440}};
+constexpr OutputSize kOutputSizes[] = {{L"Window", 0, 0}, {L"720p", 1280, 720}, {L"1080p", 1920, 1080}, {L"1440p", 2560, 1440}};
 constexpr int kOutputSizeCount = static_cast<int>(sizeof(kOutputSizes) / sizeof(kOutputSizes[0]));
 
 struct NamedPreset {
     std::wstring name;
     pox::Params params;
     bool builtIn;
-};
-
-enum ControlId {
-    kIdPreset = 2000,
-    kIdEditCopy,
-    kIdDeletePreset,
-    kIdEyeLeft,
-    kIdEyeRight,
-    kIdBothEyes,
-    kIdAlignSeam,
-    kIdUndoVignette,
-    kIdUpright,
-    kIdSymmetric,
-    kIdGamma,
-    kIdFillEdges,
-    kIdShowOverlays,
-    kIdMirrorFallback,
-    kIdCompositor,
-    kIdOutputSize,
-    kIdFullscreen,
-    kIdStatus,
-    kIdCustomHeading,
-    kIdBackToDefaults,
-    kIdNameLabel,
-    kIdName,
-    kIdSavePreset,
-    kIdSliderLabelFirst = 2100,
-    kIdSliderFirst = 2110,
 };
 
 // Tests point this at their own folder, so they can't touch real settings.
@@ -91,13 +65,7 @@ std::wstring TestSettingsDir() {
 std::wstring SettingsDir() {
     std::wstring out = TestSettingsDir();
     if (!out.empty()) return out;
-    PWSTR raw = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw))) {
-        out = std::wstring(raw) + L"\\pox-vr-tools";
-        CoTaskMemFree(raw);
-        CreateDirectoryW(out.c_str(), nullptr);
-    }
-    return out;
+    return pox::DataDir();
 }
 std::wstring SettingsPath() { return SettingsDir() + L"\\viewer.ini"; }
 std::wstring PresetsPath() { return SettingsDir() + L"\\presets.ini"; }
@@ -219,20 +187,19 @@ void WriteUserPreset(const std::wstring& name, const pox::Params& params) {
 
 enum class Source { None, Layer, Mirror };
 
-// Sliders use whole-number positions, scaled to each setting's range.
+// The Custom preset's sliders. Each goes from 0 to `most`, in steps of `step`.
 struct SliderDef {
     const wchar_t* name;
-    const wchar_t* unit;
+    const wchar_t* format;
     float pox::Params::*field;
-    float scale;  // setting = position / scale
-    int maxPosition;
+    float most, step;
 };
 constexpr int kSliderCount = 4;
 const SliderDef kSliders[kSliderCount] = {
-    {L"Dead zone (bigger holds steadier)", L"deg", &pox::Params::deadZoneDeg, 10.0f, 300},
-    {L"Follow inside dead zone (lower holds steadier)", L"%", &pox::Params::smoothInsidePct, 100.0f, 500},
-    {L"Follow outside dead zone (lower holds steadier)", L"", &pox::Params::smoothOutside, 10.0f, 1000},
-    {L"FOV crop (bigger hides edges)", L"deg", &pox::Params::cropDeg, 10.0f, 350},
+    {L"Dead zone (bigger is steadier)", L"%.1f\u00B0", &pox::Params::deadZoneDeg, 30.0f, 0.1f},
+    {L"Follow inside it (lower is steadier)", L"%.2f%%", &pox::Params::smoothInsidePct, 5.0f, 0.01f},
+    {L"Follow outside it (lower is steadier)", L"%.1f", &pox::Params::smoothOutside, 100.0f, 0.1f},
+    {L"Crop (bigger hides the edges)", L"%.1f\u00B0", &pox::Params::cropDeg, 35.0f, 0.1f},
 };
 
 class Viewer {
@@ -252,7 +219,7 @@ public:
         RegisterClassW(&wc);
         RECT r{0, 0, 1280, 720};
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-        hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"pox-vr-tools", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+        hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"PukeFreeSpectator", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                 r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, this);
         if (!hwnd_) return false;
         ShowWindow(hwnd_, SW_SHOW);
@@ -260,7 +227,7 @@ public:
         if (GetEnvironmentVariableW(L"POX_VIEWER_LOG", logPath, MAX_PATH) > 0 && _wfopen_s(&log_, logPath, L"w") == 0 && log_)
             fputs("tick,dt,preset,source,frame,angleDeg,sx,sy,sz,sw,vx,vy,vz,vw\n", log_);
         if (!mapping_.Open()) {
-            MessageBoxW(hwnd_, L"Could not open shared memory. A different version of the layer may be running.", L"pox-vr-tools", MB_ICONERROR);
+            MessageBoxW(hwnd_, L"Could not open shared memory. A different version of the layer may be running.", L"PukeFreeSpectator", MB_ICONERROR);
             return false;
         }
         CreatePanel(instance);
@@ -274,9 +241,8 @@ public:
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) running_ = false;
                 // Shortcut keys keep working while a panel control has focus, except when typing a name.
-                if (msg.message == WM_KEYDOWN && panel_ && (msg.hwnd == panel_ || IsChild(panel_, msg.hwnd)) && msg.hwnd != GetDlgItem(panel_, kIdName) && IsShortcut(msg.wParam)) {
-                    OnKey(msg.wParam);
-                    continue;
+                if (msg.message == WM_KEYDOWN && panel_.Owns(msg.hwnd)) {
+                    if (panel_.IsNameBox(msg.hwnd) ? panel_.OnNameKey(msg.wParam) : IsShortcut(msg.wParam) && (OnKey(msg.wParam), true)) continue;
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -323,170 +289,86 @@ private:
         return p ? p->params : kCustomDefaults;
     }
 
-    HWND AddControl(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
-        HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, panel_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
-        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
-        return c;
-    }
-
     // A separate window, so it isn't in the image OBS Game Capture records.
     void CreatePanel(HINSTANCE instance) {
-        INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES};
-        InitCommonControlsEx(&icc);
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = &Viewer::PanelProc;
-        wc.hInstance = instance;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-        wc.lpszClassName = L"PoxVrControls";
-        RegisterClassW(&wc);
-        constexpr int kWidth = 300, kRow = 22;
-        const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        RECT main{};
-        GetWindowRect(hwnd_, &main);
-        panel_ = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"pox-vr-tools controls", style, main.right + 8, main.top, kWidth + 16, 400, hwnd_, nullptr, instance, this);
-        if (!panel_) return;
-        // Also keeps this window out of OBS Window and Display Capture. Tests can turn this off to photograph the layout.
+        // Also kept out of OBS Window and Display Capture. Tests can turn that off to photograph it.
         wchar_t capturable[4] = {};
-        if (GetEnvironmentVariableW(L"POX_VIEWER_TEST_CAPTURABLE_PANEL", capturable, 4) == 0) SetWindowDisplayAffinity(panel_, WDA_EXCLUDEFROMCAPTURE);
-
-        int y = 10;
-        AddControl(L"STATIC", L"Preset:", 0, 12, y + 3, 42, 18, 0);
-        AddControl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 56, y, kWidth - 68, 240, kIdPreset);
-        y += 28;
-        AddControl(L"BUTTON", L"Edit a copy", BS_PUSHBUTTON, 56, y, 104, 24, kIdEditCopy);
-        AddControl(L"BUTTON", L"Delete preset", BS_PUSHBUTTON, 166, y, 122, 24, kIdDeletePreset);
-        y += 34;
-        AddControl(L"BUTTON", L"Main (dominant) eye", BS_GROUPBOX, 10, y, kWidth - 20, 18 + 4 * kRow + 6, 0);
-        y += 20;
-        AddControl(L"BUTTON", L"Left", BS_AUTORADIOBUTTON | WS_GROUP, 22, y, 90, kRow - 2, kIdEyeLeft);
-        AddControl(L"BUTTON", L"Right", BS_AUTORADIOBUTTON, 122, y, 90, kRow - 2, kIdEyeRight);
-        y += kRow;
-        AddControl(L"BUTTON", L"Other eye fills the side", BS_AUTOCHECKBOX | WS_GROUP, 22, y, kWidth - 44, kRow - 2, kIdBothEyes);
-        y += kRow;
-        AddControl(L"BUTTON", L"Line up the eyes at the join", BS_AUTOCHECKBOX, 22, y, kWidth - 44, kRow - 2, kIdAlignSeam);
-        y += kRow;
-        AddControl(L"BUTTON", L"Undo the game's edge darkening", BS_AUTOCHECKBOX, 22, y, kWidth - 44, kRow - 2, kIdUndoVignette);
-        y += kRow + 14;
-        const struct {
-            const wchar_t* label;
-            int id;
-        } checks[] = {
-            {L"Keep the horizon level", kIdUpright},
-            {L"Symmetric view", kIdSymmetric},
-            {L"Gamma fix (if too dark or washed out)", kIdGamma},
-            {L"Blur-fill the black edges", kIdFillEdges},
-            {L"Capture any game through SteamVR", kIdCompositor},
-            {L"Show overlays (uses SteamVR's mirror)", kIdShowOverlays},
-            {L"Use SteamVR's mirror if there's no clean capture", kIdMirrorFallback},
-        };
-        for (const auto& c : checks) {
-            AddControl(L"BUTTON", c.label, BS_AUTOCHECKBOX, 12, y, kWidth - 24, kRow - 2, c.id);
-            y += kRow;
-        }
-        y += 6;
-        AddControl(L"STATIC", L"Output size (for OBS):", 0, 12, y + 3, 120, 18, 0);
-        HWND combo = AddControl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 134, y, kWidth - 146, 160, kIdOutputSize);
-        for (const OutputSize& s : kOutputSizes) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.name));
-        y += 30;
-        AddControl(L"BUTTON", L"Fullscreen", BS_PUSHBUTTON, 12, y, 90, 24, kIdFullscreen);
-        y += 32;
-        AddControl(L"STATIC", L"", SS_LEFT, 12, y, kWidth - 24, 18, kIdStatus);
-        y += 24;
-        panelBaseHeight_ = y;
-
-        // Custom section: shown below the rest while Custom is selected.
-        AddControl(L"BUTTON", L"Custom", BS_GROUPBOX, 10, y, kWidth - 20, 20 + kSliderCount * 50 + 62, kIdCustomHeading);
-        y += 20;
-        for (int i = 0; i < kSliderCount; ++i) {
-            AddControl(L"STATIC", L"", 0, 22, y, kWidth - 44, 18, kIdSliderLabelFirst + i);
-            HWND slider = AddControl(TRACKBAR_CLASSW, L"", TBS_NOTICKS | TBS_HORZ, 16, y + 18, kWidth - 32, 28, kIdSliderFirst + i);
-            SendMessageW(slider, TBM_SETRANGEMIN, FALSE, 0);
-            SendMessageW(slider, TBM_SETRANGEMAX, FALSE, kSliders[i].maxPosition);
-            y += 50;
-        }
-        AddControl(L"BUTTON", L"Back to defaults", BS_PUSHBUTTON, 22, y, 120, 24, kIdBackToDefaults);
-        y += 32;
-        AddControl(L"STATIC", L"Name:", 0, 22, y + 4, 36, 18, kIdNameLabel);
-        HWND name = AddControl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 60, y, 118, 22, kIdName);
-        SendMessageW(name, EM_SETLIMITTEXT, kMaxPresetName, 0);
-        AddControl(L"BUTTON", L"Save as preset", BS_PUSHBUTTON, 184, y - 1, 104, 24, kIdSavePreset);
-        y += 34;
-        panelFullHeight_ = y;
-
-        RebuildPresetList();
+        const bool hide = GetEnvironmentVariableW(L"POX_VIEWER_TEST_CAPTURABLE_PANEL", capturable, 4) == 0;
+        if (!panel_.Create(instance, hwnd_, hide, static_cast<int>(kMaxPresetName), [this](pox::PanelCmd cmd, int index, float value) { OnPanel(cmd, index, value); })) return;
         SyncPanel();
-        if (settings.panelVisible) ShowWindow(panel_, SW_SHOWNOACTIVATE);
-    }
-
-    void RebuildPresetList() {
-        HWND combo = GetDlgItem(panel_, kIdPreset);
-        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-        for (const NamedPreset& p : presets_) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(p.name.c_str()));
-        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kCustomName));
-    }
-
-    void SetChecked(int id, bool on) {
-        SendDlgItemMessageW(panel_, id, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
-    }
-
-    void UpdateSliderLabel(int i) {
-        wchar_t text[120];
-        swprintf_s(text, L"%s: %.2f %s", kSliders[i].name, settings.custom.*kSliders[i].field, kSliders[i].unit);
-        SetDlgItemTextW(panel_, kIdSliderLabelFirst + i, text);
-    }
-
-    void SyncSliders() {
-        for (int i = 0; i < kSliderCount; ++i) {
-            SendDlgItemMessageW(panel_, kIdSliderFirst + i, TBM_SETPOS, TRUE, static_cast<LPARAM>(settings.custom.*kSliders[i].field * kSliders[i].scale + 0.5f));
-            UpdateSliderLabel(i);
-        }
+        panel_.Show(settings.panelVisible);
     }
 
     // Shows the current settings on the panel, however they were changed.
     void SyncPanel() {
-        if (!panel_) return;
-        const bool custom = settings.presetName == kCustomName;
-        int index = static_cast<int>(presets_.size());  // Custom is listed last
-        for (size_t i = 0; i < presets_.size(); ++i) {
-            if (presets_[i].name == settings.presetName) index = static_cast<int>(i);
+        pox::PanelState s;
+        if (messageUntilMs_) {
+            s.light = pox::PanelState::Light::Message;
+            s.status = message_;
+        } else if (source_ == Source::Layer) {
+            s.light = pox::PanelState::Light::Live;
+            s.status = producer_ == pox::Producer::Driver ? L"Live (driver)" : producer_ == pox::Producer::Compositor ? L"Live (compositor)" : L"Live (game)";
+        } else if (source_ == Source::Mirror) {
+            s.light = pox::PanelState::Light::Mirror;
+            s.status = L"SteamVR mirror";
+        } else {
+            s.status = L"Waiting for a game";
         }
-        SendDlgItemMessageW(panel_, kIdPreset, CB_SETCURSEL, index, 0);
-        const NamedPreset* active = FindPreset(settings.presetName);
-        EnableWindow(GetDlgItem(panel_, kIdEditCopy), active && settings.presetName != kOffName);
-        EnableWindow(GetDlgItem(panel_, kIdDeletePreset), active && !active->builtIn);
-        SetChecked(kIdEyeLeft, settings.eye == 0);
-        SetChecked(kIdEyeRight, settings.eye == 1);
-        SetChecked(kIdBothEyes, settings.bothEyes);
-        SetChecked(kIdAlignSeam, settings.alignSeam);
-        EnableWindow(GetDlgItem(panel_, kIdAlignSeam), settings.bothEyes);
-        SetChecked(kIdUndoVignette, settings.undoVignette);
-        EnableWindow(GetDlgItem(panel_, kIdUndoVignette), settings.bothEyes);
-        SetChecked(kIdUpright, settings.keepUpright);
-        SetChecked(kIdSymmetric, settings.symmetric);
-        SetChecked(kIdGamma, settings.gammaFix);
-        SetChecked(kIdFillEdges, settings.fillEdges);
-        SetChecked(kIdCompositor, settings.compositorCapture);
-        SetChecked(kIdShowOverlays, settings.showOverlays);
-        SetChecked(kIdMirrorFallback, settings.mirrorFallback);
-        SendDlgItemMessageW(panel_, kIdOutputSize, CB_SETCURSEL, settings.outputSize, 0);
 
-        // The Custom section only appears in Custom mode; the window grows to fit it.
-        SyncSliders();
-        RECT r{0, 0, 300, custom ? panelFullHeight_ : panelBaseHeight_};
-        AdjustWindowRectEx(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOOLWINDOW);
-        SetWindowPos(panel_, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        s.custom = settings.presetName == kCustomName;
+        s.preset = static_cast<int>(presets_.size());  // Custom is listed last
+        for (size_t i = 0; i < presets_.size(); ++i) {
+            const std::wstring& name = presets_[i].name;
+            const wchar_t* key = !presets_[i].builtIn ? L"" : name == kOffName ? L"0" : name == L"Wide" ? L"1" : name == L"Narrow" ? L"2" : name == L"Mild" ? L"3" : L"4";
+            s.presets.push_back({name, key});
+            if (name == settings.presetName) s.preset = static_cast<int>(i);
+        }
+        s.presets.push_back({kCustomName, L"5"});
+        const NamedPreset* active = FindPreset(settings.presetName);
+        if (settings.presetName == kOffName) {
+            s.presetHint = L"Your head movement, unchanged";
+        } else {
+            const pox::Params p = ActiveParams();
+            wchar_t hint[80];
+            swprintf_s(hint, L"Steady within %.3g\u00B0, crops %.3g\u00B0", p.deadZoneDeg, p.cropDeg);
+            s.presetHint = hint;
+        }
+        s.canEditCopy = active && settings.presetName != kOffName;
+        s.canDelete = active && !active->builtIn;
+        if (s.custom) {
+            for (const SliderDef& d : kSliders) {
+                wchar_t value[24];
+                swprintf_s(value, d.format, settings.custom.*d.field);
+                s.sliders.push_back({d.name, value, std::clamp(settings.custom.*d.field / d.most, 0.0f, 1.0f)});
+            }
+        }
+        s.eye = settings.eye;
+        s.bothEyes = settings.bothEyes;
+        s.alignSeam = settings.alignSeam;
+        s.undoVignette = settings.undoVignette;
+        s.upright = settings.keepUpright;
+        s.symmetric = settings.symmetric;
+        s.gamma = settings.gammaFix;
+        s.fillEdges = settings.fillEdges;
+        s.compositor = settings.compositorCapture;
+        s.showOverlays = settings.showOverlays;
+        s.mirrorFallback = settings.mirrorFallback;
+        s.fullscreen = fullscreen_;
+        for (const OutputSize& o : kOutputSizes) s.outputSizes.push_back({o.name, L""});
+        s.outputSize = settings.outputSize;
+        panel_.Set(std::move(s));
     }
 
-    void SetStatus(const std::wstring& text, bool isMessage = true) {
-        if (!panel_) return;
-        SetDlgItemTextW(panel_, kIdStatus, text.c_str());
-        messageUntilMs_ = isMessage ? GetTickCount64() + 4000 : 0;
+    // A message in the panel's status line for a few seconds.
+    void SetStatus(const std::wstring& text) {
+        message_ = text;
+        messageUntilMs_ = GetTickCount64() + 4000;
+        SyncPanel();
     }
 
     bool Confirm(const std::wstring& question) {
         if (!TestSettingsDir().empty()) return true;  // tests can't answer a dialog
-        return MessageBoxW(panel_, question.c_str(), L"pox-vr-tools", MB_YESNO | MB_ICONQUESTION) == IDYES;
+        return MessageBoxW(panel_.hwnd(), question.c_str(), L"PukeFreeSpectator", MB_YESNO | MB_ICONQUESTION) == IDYES;
     }
 
     void SelectPreset(const std::wstring& name) {
@@ -495,17 +377,15 @@ private:
     }
 
     void SaveCustomAsPreset() {
-        wchar_t raw[kMaxPresetName + 2] = {};
-        GetDlgItemTextW(panel_, kIdName, raw, static_cast<int>(kMaxPresetName + 2));
-        std::wstring name = raw;
+        std::wstring name = panel_.Name();
         while (!name.empty() && iswspace(name.back())) name.pop_back();
         while (!name.empty() && iswspace(name.front())) name.erase(name.begin());
         if (name.empty()) {
-            SetStatus(L"Type a name for the preset first");
+            SetStatus(L"Type a preset name first");
             return;
         }
         if (name.find_first_of(L"[]=;") != std::wstring::npos) {
-            SetStatus(L"Names can't contain [ ] = or ;");
+            SetStatus(L"Names can't have [ ] = ;");
             return;
         }
         if (_wcsicmp(name.c_str(), kCustomName) == 0) {
@@ -514,16 +394,15 @@ private:
         }
         const NamedPreset* existing = FindPreset(name);
         if (existing && existing->builtIn) {
-            SetStatus(L"That name belongs to a built-in preset");
+            SetStatus(L"That's a built-in preset");
             return;
         }
         if (existing && !Confirm(L"Replace the preset \"" + existing->name + L"\"?")) return;
         const std::wstring stored = existing ? existing->name : name;
         WriteUserPreset(stored, settings.custom);
         ReloadPresets();
-        RebuildPresetList();
         SelectPreset(stored);
-        SetDlgItemTextW(panel_, kIdName, L"");
+        panel_.ClearName();
         SetStatus(L"Saved preset: " + stored);
     }
 
@@ -534,59 +413,48 @@ private:
         if (!Confirm(L"Delete the preset \"" + name + L"\"?")) return;
         WritePrivateProfileSectionW(name.c_str(), nullptr, PresetsPath().c_str());
         ReloadPresets();
-        RebuildPresetList();
         SelectPreset(L"Strong");
         SetStatus(L"Deleted preset: " + name);
     }
 
-    void OnSliderMoved(HWND slider) {
-        for (int i = 0; i < kSliderCount; ++i) {
-            if (GetDlgItem(panel_, kIdSliderFirst + i) != slider) continue;
-            const auto position = SendMessageW(slider, TBM_GETPOS, 0, 0);
-            settings.custom.*kSliders[i].field = static_cast<float>(position) / kSliders[i].scale;
-            UpdateSliderLabel(i);
-        }
-    }
-
-    void OnPanelCommand(int id, int code) {
-        const bool checked = SendDlgItemMessageW(panel_, id, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        switch (id) {
-            case kIdPreset: {
-                if (code != CBN_SELCHANGE) return;
-                const int index = static_cast<int>(SendDlgItemMessageW(panel_, kIdPreset, CB_GETCURSEL, 0, 0));
-                settings.presetName = index >= 0 && index < static_cast<int>(presets_.size()) ? presets_[index].name : std::wstring(kCustomName);
-                break;
-            }
-            case kIdEditCopy:
+    void OnPanel(pox::PanelCmd cmd, int index, float value) {
+        using Cmd = pox::PanelCmd;
+        const bool on = index != 0;
+        switch (cmd) {
+            case Cmd::Preset: settings.presetName = index >= 0 && index < static_cast<int>(presets_.size()) ? presets_[index].name : std::wstring(kCustomName); break;
+            case Cmd::EditCopy:
                 settings.custom = ActiveParams();
                 settings.presetName = kCustomName;
                 break;
-            case kIdDeletePreset: DeleteCurrentPreset(); return;
-            case kIdBackToDefaults: settings.custom = kCustomDefaults; break;
-            case kIdSavePreset: SaveCustomAsPreset(); return;
-            case kIdEyeLeft: SetEye(0); break;
-            case kIdEyeRight: SetEye(1); break;
-            case kIdBothEyes: settings.bothEyes = checked; break;
-            case kIdAlignSeam: settings.alignSeam = checked; break;
-            case kIdUndoVignette: settings.undoVignette = checked; break;
-            case kIdUpright:
-                settings.keepUpright = checked;
+            case Cmd::DeletePreset: DeleteCurrentPreset(); return;
+            case Cmd::SavePreset: SaveCustomAsPreset(); return;
+            case Cmd::BackToDefaults: settings.custom = kCustomDefaults; break;
+            case Cmd::Slider: {
+                if (index < 0 || index >= kSliderCount) return;
+                const SliderDef& d = kSliders[index];
+                settings.custom.*d.field = std::round(value * d.most / d.step) * d.step;
+                break;
+            }
+            case Cmd::Eye: SetEye(index); break;
+            case Cmd::BothEyes: settings.bothEyes = on; break;
+            case Cmd::AlignSeam: settings.alignSeam = on; break;
+            case Cmd::UndoVignette: settings.undoVignette = on; break;
+            case Cmd::Upright:
+                settings.keepUpright = on;
                 stabilizer_.Reset();
                 break;
-            case kIdSymmetric: settings.symmetric = checked; break;
-            case kIdGamma: settings.gammaFix = checked; break;
-            case kIdFillEdges: settings.fillEdges = checked; break;
-            case kIdCompositor:
-                settings.compositorCapture = checked;
+            case Cmd::Symmetric: settings.symmetric = on; break;
+            case Cmd::Gamma: settings.gammaFix = on; break;
+            case Cmd::FillEdges: settings.fillEdges = on; break;
+            case Cmd::Compositor:
+                settings.compositorCapture = on;
                 compositorPid_ = 0;
                 break;
-            case kIdShowOverlays: settings.showOverlays = checked; break;
-            case kIdMirrorFallback: settings.mirrorFallback = checked; break;
-            case kIdOutputSize:
-                if (code != CBN_SELCHANGE) return;
-                SetOutputSize(static_cast<int>(SendDlgItemMessageW(panel_, kIdOutputSize, CB_GETCURSEL, 0, 0)));
-                break;
-            case kIdFullscreen: ToggleFullscreen(); break;
+            case Cmd::ShowOverlays: settings.showOverlays = on; break;
+            case Cmd::MirrorFallback: settings.mirrorFallback = on; break;
+            case Cmd::OutputSize: SetOutputSize(index); break;
+            case Cmd::Fullscreen: ToggleFullscreen(); break;
+            case Cmd::Closed: settings.panelVisible = false; return;
             default: return;
         }
         UpdateTitle();
@@ -613,29 +481,8 @@ private:
     }
 
     void TogglePanel() {
-        if (!panel_) return;
-        settings.panelVisible = !IsWindowVisible(panel_);
-        ShowWindow(panel_, settings.panelVisible ? SW_SHOWNOACTIVATE : SW_HIDE);
-    }
-
-    static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-        if (msg == WM_NCCREATE)
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
-        auto* self = reinterpret_cast<Viewer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        switch (msg) {
-            case WM_COMMAND:
-                if (self) self->OnPanelCommand(LOWORD(wp), HIWORD(wp));
-                return 0;
-            case WM_HSCROLL:
-                if (self && lp) self->OnSliderMoved(reinterpret_cast<HWND>(lp));
-                return 0;
-            case WM_CLOSE:
-                if (self) self->settings.panelVisible = false;
-                ShowWindow(hwnd, SW_HIDE);
-                return 0;
-            default:
-                return DefWindowProcW(hwnd, msg, wp, lp);
-        }
+        settings.panelVisible = !panel_.Visible();
+        panel_.Show(settings.panelVisible);
     }
 
     // Loads the capture DLL into SteamVR's compositor once per SteamVR run, while this option is on, unless the capture
@@ -858,16 +705,10 @@ private:
                                 : source_ == Source::Mirror ? (settings.showOverlays ? L"SteamVR mirror" : L"SteamVR mirror (no clean capture for this game)")
                                                             : (settings.mirrorFallback || settings.showOverlays ? L"waiting for SteamVR or a game" : L"waiting for a game");
         wchar_t title[200];
-        swprintf_s(title, L"pox-vr-tools | %s | %s | T: controls", status, settings.presetName.c_str());
+        swprintf_s(title, L"PukeFreeSpectator | %s | %s | T: controls", status, settings.presetName.c_str());
         SetWindowTextW(hwnd_, title);
-        if (panel_) {
-            // Don't overwrite a message the panel is still showing.
-            if (!messageUntilMs_ || GetTickCount64() > messageUntilMs_) {
-                SetDlgItemTextW(panel_, kIdStatus, status);
-                messageUntilMs_ = 0;
-            }
-            SyncPanel();
-        }
+        if (GetTickCount64() > messageUntilMs_) messageUntilMs_ = 0;  // a message has been shown long enough
+        SyncPanel();
     }
 
     void ToggleFullscreen() {
@@ -955,8 +796,8 @@ private:
     }
 
     std::vector<NamedPreset> presets_;
-    HWND panel_ = nullptr;
-    int panelBaseHeight_ = 400, panelFullHeight_ = 400;
+    pox::ControlPanel panel_;
+    std::wstring message_;
     uint64_t messageUntilMs_ = 0;
     FILE* log_ = nullptr;
     DWORD compositorPid_ = 0;

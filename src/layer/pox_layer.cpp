@@ -33,6 +33,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../common/data_dir.h"
 #include "../common/shared.h"
 
 using Microsoft::WRL::ComPtr;
@@ -41,18 +42,7 @@ namespace {
 
 constexpr char kLayerName[] = "XR_APILAYER_POX_stabilizer";
 
-std::wstring LocalDataDir() {
-    PWSTR raw = nullptr;
-    std::wstring out;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw))) {
-        out = std::wstring(raw) + L"\\pox-vr-tools";
-        CoTaskMemFree(raw);
-    } else {
-        wchar_t env[MAX_PATH] = {};
-        if (GetEnvironmentVariableW(L"LOCALAPPDATA", env, MAX_PATH) > 0) out = std::wstring(env) + L"\\pox-vr-tools";
-    }
-    return out;
-}
+std::wstring LocalDataDir() { return pox::DataDir(); }
 
 // The folder holding this DLL. Readable in every launch, unlike the user folder in some Steam launches.
 std::wstring ModuleDir() {
@@ -81,7 +71,7 @@ void Log(const char* fmt, ...) {
     bool usedFallback = false;
     if (!f) {  // Keep a record of why the usual log can't be written.
         wchar_t temp[MAX_PATH] = {};
-        if (GetTempPathW(MAX_PATH, temp) > 0) f = _wfopen((std::wstring(temp) + L"pox-vr-tools-layer.log").c_str(), L"a");
+        if (GetTempPathW(MAX_PATH, temp) > 0) f = _wfopen((std::wstring(temp) + L"PukeFreeSpectator-layer.log").c_str(), L"a");
         usedFallback = f != nullptr;
     }
     if (!f) return;

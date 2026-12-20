@@ -11,7 +11,7 @@
 // stops for good after repeated failures. The pointers are checked every 2 s (if the oculus driver rewrites them, they
 // are looked up again) and put back at shutdown. On setups without the oculus driver and LibOVR it does nothing.
 //
-// Files, in %LOCALAPPDATA%\pox-vr-tools: capture_driver.log, and capture_driver_off (if present when SteamVR starts,
+// Files, in %LOCALAPPDATA%\PukeFreeSpectator: capture_driver.log, and capture_driver_off (if present when SteamVR starts,
 // the driver stays idle). Install and remove: tools\capture_driver.ps1.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "../common/data_dir.h"
 #include "../common/process_name.h"
 #include "../common/shared.h"
 
@@ -68,10 +69,8 @@ void SetUpFolder() {
     if (GetEnvironmentVariableW(L"POX_CAPTURE_DRIVER_DIR", over, MAX_PATH) > 0) {
         g_dir = over;
     } else {
-        PWSTR local = nullptr;
-        if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return;
-        g_dir = std::wstring(local) + L"\\pox-vr-tools";
-        CoTaskMemFree(local);
+        g_dir = pox::DataDir();
+        if (g_dir.empty()) return;
     }
     CreateDirectoryW(g_dir.c_str(), nullptr);
     g_logPath = g_dir + L"\\capture_driver.log";

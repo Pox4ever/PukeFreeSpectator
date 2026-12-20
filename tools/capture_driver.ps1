@@ -16,7 +16,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell 5.1 doesn't fill $PSScriptRoot in parameter defaults, so the default is set here: the installed
-# layout (Program Files\pox-vr-tools\tools\..\capture_driver\poxcapture), else the build output in the project.
+# layout (Program Files\PukeFreeSpectator\tools\..\capture_driver\poxcapture), else the build output in the project.
 if (-not $Folder) {
     $here = Split-Path -Parent $MyInvocation.MyCommand.Path
     $Folder = Join-Path $here '..\capture_driver\poxcapture'
@@ -29,7 +29,7 @@ $paths = Get-Content $vrpaths -Raw | ConvertFrom-Json
 $runtime = @($paths.runtime)[0]
 $vrpathreg = Join-Path $runtime 'bin\win64\vrpathreg.exe'
 if (-not (Test-Path $vrpathreg)) { throw "vrpathreg.exe wasn't found at $vrpathreg" }
-$dataDir = Join-Path $env:LOCALAPPDATA 'pox-vr-tools'
+$dataDir = Join-Path $env:LOCALAPPDATA 'PukeFreeSpectator'
 $offFile = Join-Path $dataDir 'capture_driver_off'
 $log = Join-Path $dataDir 'capture_driver.log'
 
