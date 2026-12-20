@@ -1,11 +1,13 @@
 // Stabilized desktop view of a VR game, with a floating control panel that's hidden from capture.
 // Keys: 0 off, 1 Wide, 2 Narrow, 3 Mild, 4 Strong, 5 Custom, T control panel, V overlays, M mirror fallback,
 // C compositor capture, U keep upright, E swap main eye, D both eyes, S symmetric FOV, G gamma fix, B blur-fill edges,
-// P mirror pose mode, F fullscreen, Esc quit.
+// X swap general and game settings, P mirror pose mode, F fullscreen, Esc quit.
 //
 // Capture sources. Overlay-free frames come from the OpenXR layer (OpenXR games) or from pox_compositor.dll, which
 // the viewer loads into SteamVR's compositor (any SteamVR game). SteamVR's mirror is optional and off by default: it
 // doesn't stabilize properly and includes overlays and the SteamVR interface.
+//
+// A game can have its own settings (game_profiles.h); they're used while that game runs.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -27,6 +29,8 @@
 #include "../common/stabilizer.h"
 #include "../compositor/load_into_compositor.h"
 #include "capture_reader.h"
+#include "clipboard.h"
+#include "game_profiles.h"
 #include "panel.h"
 #include "rtss_guard.h"
 #include "steamvr_source.h"
@@ -69,26 +73,24 @@ std::wstring SettingsDir() {
 }
 std::wstring SettingsPath() { return SettingsDir() + L"\\viewer.ini"; }
 std::wstring PresetsPath() { return SettingsDir() + L"\\presets.ini"; }
+std::wstring OwnProfilesDir() { return SettingsDir() + L"\\profiles"; }
+// The profiles that come with the program, beside it.
+std::wstring ReadyMadeProfilesDir() {
+    if (const std::wstring test = TestSettingsDir(); !test.empty()) return test + L"\\readymade";
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    const std::wstring exe = path;
+    return exe.substr(0, exe.find_last_of(L"\\/")) + L"\\profiles";
+}
 
-// These settings files hold text, so fractional values are stored in hundredths.
-int Hundredths(float v) { return static_cast<int>(v * 100.0f + 0.5f); }
-
-struct Settings {
-    std::wstring presetName = L"Strong";
-    pox::Params custom = kCustomDefaults;
-    bool keepUpright = false;
-    bool symmetric = true;
+// The GameLook part can be different per game; the rest is the same for all.
+struct Settings : pox::GameLook {
     bool showOverlays = false;
-    bool gammaFix = false;
-    bool fillEdges = true;  // blurred mirror image instead of black past the captured picture
     bool mirrorFallback = false;
     bool compositorCapture = true;
     bool panelVisible = true;
     int outputSize = 0;
-    int eye = 0;            // the main (dominant) eye
-    bool bothEyes = true;   // the other eye fills what the main eye can't see
-    bool alignSeam = true;  // line the eyes up at the join
-    bool undoVignette = true;  // undo a game's own edge darkening (when measured), so the join doesn't show
+    int eye = 0;  // the main (dominant) eye
     pox::MirrorPoseMode poseMode = pox::MirrorPoseMode::RenderPose;
 };
 
@@ -96,61 +98,49 @@ Settings LoadSettings() {
     Settings s;
     const std::wstring path = SettingsPath();
     auto read = [&](const wchar_t* key, int fallback) { return static_cast<int>(GetPrivateProfileIntW(L"viewer", key, fallback, path.c_str())); };
-    wchar_t name[kMaxPresetName + 2] = {};
-    if (GetPrivateProfileStringW(L"viewer", L"presetName", L"", name, static_cast<DWORD>(kMaxPresetName + 2), path.c_str()) > 0) {
-        s.presetName = name;
-    } else {
+    pox::IniLines look;
+    for (const auto& [key, unused] : pox::LookLines({})) look.push_back({key, pox::IniText(path, L"viewer", key.c_str())});
+    pox::ApplyLines(look, &s);
+    if (look[0].second.empty()) {
         // Settings from before named presets stored a number.
         constexpr const wchar_t* kOldNames[] = {L"Off", L"Wide", L"Narrow", L"Mild", L"Strong"};
         const int old = read(L"preset", 4);
         s.presetName = kOldNames[std::clamp(old, 0, 4)];
     }
-    auto readCustom = [&](const wchar_t* key, float fallback) { return static_cast<float>(read(key, Hundredths(fallback))) / 100.0f; };
-    s.custom.smoothOutside = readCustom(L"customOutside", s.custom.smoothOutside);
-    s.custom.smoothInsidePct = readCustom(L"customInside", s.custom.smoothInsidePct);
-    s.custom.deadZoneDeg = readCustom(L"customDeadZone", s.custom.deadZoneDeg);
-    s.custom.cropDeg = readCustom(L"customCrop", s.custom.cropDeg);
-    s.keepUpright = read(L"keepUpright", s.keepUpright) != 0;
-    s.symmetric = read(L"symmetric", s.symmetric) != 0;
     s.showOverlays = read(L"showOverlays", s.showOverlays) != 0;
-    s.gammaFix = read(L"gammaFix", s.gammaFix) != 0;
-    s.fillEdges = read(L"fillEdges", s.fillEdges) != 0;
     s.mirrorFallback = read(L"useMirror", s.mirrorFallback) != 0;
     s.compositorCapture = read(L"compositorCapture", s.compositorCapture) != 0;
     s.panelVisible = read(L"panelVisible", s.panelVisible) != 0;
     s.outputSize = std::clamp(read(L"outputSize", s.outputSize), 0, kOutputSizeCount - 1);
     s.eye = read(L"eye", s.eye) ? 1 : 0;
-    s.bothEyes = read(L"bothEyes", s.bothEyes) != 0;
-    s.alignSeam = read(L"alignSeam", s.alignSeam) != 0;
-    s.undoVignette = read(L"undoVignette", s.undoVignette) != 0;
     s.poseMode = read(L"mirrorPoseLatest", 0) ? pox::MirrorPoseMode::Latest : pox::MirrorPoseMode::RenderPose;
     return s;
 }
 
-void SaveSettings(const Settings& s) {
+pox::IniLines SettingsLines(const Settings& s) {
+    pox::IniLines out = pox::LookLines(s);
+    const auto add = [&](const wchar_t* key, int value) { out.push_back({key, std::to_wstring(value)}); };
+    add(L"showOverlays", s.showOverlays);
+    add(L"useMirror", s.mirrorFallback);
+    add(L"compositorCapture", s.compositorCapture);
+    add(L"panelVisible", s.panelVisible);
+    add(L"outputSize", s.outputSize);
+    add(L"eye", s.eye);
+    add(L"mirrorPoseLatest", s.poseMode == pox::MirrorPoseMode::Latest);
+    return out;
+}
+
+// Writes what changed since the last time, which `saved` holds.
+void SaveSettings(const Settings& s, pox::IniLines* saved) {
+    pox::IniLines lines = SettingsLines(s);
+    if (lines == *saved) return;
     const std::wstring path = SettingsPath();
-    auto write = [&](const wchar_t* key, int value) { WritePrivateProfileStringW(L"viewer", key, std::to_wstring(value).c_str(), path.c_str()); };
-    WritePrivateProfileStringW(L"viewer", L"presetName", s.presetName.c_str(), path.c_str());
-    write(L"customOutside", Hundredths(s.custom.smoothOutside));
-    write(L"customInside", Hundredths(s.custom.smoothInsidePct));
-    write(L"customDeadZone", Hundredths(s.custom.deadZoneDeg));
-    write(L"customCrop", Hundredths(s.custom.cropDeg));
-    write(L"keepUpright", s.keepUpright);
-    write(L"symmetric", s.symmetric);
-    write(L"showOverlays", s.showOverlays);
-    write(L"gammaFix", s.gammaFix);
-    write(L"fillEdges", s.fillEdges);
-    write(L"useMirror", s.mirrorFallback);
-    write(L"compositorCapture", s.compositorCapture);
-    write(L"panelVisible", s.panelVisible);
-    write(L"outputSize", s.outputSize);
-    write(L"eye", s.eye);
-    write(L"bothEyes", s.bothEyes);
-    write(L"alignSeam", s.alignSeam);
-    write(L"undoVignette", s.undoVignette);
-    write(L"mirrorPoseLatest", s.poseMode == pox::MirrorPoseMode::Latest);
-    // Settings from earlier versions.
-    for (const wchar_t* old : {L"preset", L"mirrorFallback", L"poseMode"}) WritePrivateProfileStringW(L"viewer", old, nullptr, path.c_str());
+    for (size_t i = 0; i < lines.size(); ++i)
+        if (saved->empty() || (*saved)[i] != lines[i]) WritePrivateProfileStringW(L"viewer", lines[i].first.c_str(), lines[i].second.c_str(), path.c_str());
+    if (saved->empty()) {  // settings from earlier versions
+        for (const wchar_t* old : {L"preset", L"mirrorFallback", L"poseMode"}) WritePrivateProfileStringW(L"viewer", old, nullptr, path.c_str());
+    }
+    *saved = std::move(lines);
 }
 
 // Saved presets live in their own file, one section per preset.
@@ -169,16 +159,8 @@ std::vector<NamedPreset> LoadUserPresets() {
 
 void WriteUserPreset(const std::wstring& name, const pox::Params& params) {
     const std::wstring path = PresetsPath();
-    // A Unicode file keeps names with accents intact; Windows only keeps writing Unicode if the file starts that way.
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        FILE* f = nullptr;
-        if (_wfopen_s(&f, path.c_str(), L"wb") == 0 && f) {
-            const unsigned char bom[2] = {0xFF, 0xFE};
-            fwrite(bom, 1, 2, f);
-            fclose(f);
-        }
-    }
-    auto write = [&](const wchar_t* key, float value) { WritePrivateProfileStringW(name.c_str(), key, std::to_wstring(Hundredths(value)).c_str(), path.c_str()); };
+    pox::MakeUnicodeIni(path);
+    auto write = [&](const wchar_t* key, float value) { WritePrivateProfileStringW(name.c_str(), key, std::to_wstring(pox::Hundredths(value)).c_str(), path.c_str()); };
     write(L"outside", params.smoothOutside);
     write(L"inside", params.smoothInsidePct);
     write(L"deadZone", params.deadZoneDeg);
@@ -209,7 +191,7 @@ public:
     bool Create(HINSTANCE instance) {
         rtssGuard_.Init();  // before the main window exists, so OBS can't attach first
         ReloadPresets();
-        if (!FindPreset(settings.presetName) && settings.presetName != kCustomName) settings.presetName = L"Strong";  // e.g. a deleted preset
+        if (!KnownPreset(settings.presetName)) settings.presetName = L"Strong";  // e.g. a deleted preset
         WNDCLASSW wc{};
         wc.lpfnWndProc = &Viewer::WndProc;
         wc.hInstance = instance;
@@ -256,16 +238,17 @@ public:
             if (source_ != Source::Mirror) WaitForSingleObject(mapping_.event(), 16);
             else Sleep(1);  // mirror frames have no event to wait on
             LoadCompositorCapture();
+            TrackGame();
             RenderLatest();
         }
+        SaveChanges();
         steamvr_.Shutdown();
-        SaveSettings(settings);
         return 0;
     }
 
 private:
     static bool IsShortcut(WPARAM key) {
-        return (key >= '0' && key <= '5') || key == 'T' || key == 'V' || key == 'M' || key == 'C' || key == 'U' || key == 'E' || key == 'D' || key == 'S' || key == 'G' || key == 'B' || key == 'P' || key == 'F' ||
+        return (key >= '0' && key <= '5') || key == 'T' || key == 'V' || key == 'M' || key == 'C' || key == 'U' || key == 'E' || key == 'D' || key == 'S' || key == 'G' || key == 'B' || key == 'X' || key == 'P' || key == 'F' ||
                key == VK_ESCAPE;
     }
 
@@ -288,6 +271,149 @@ private:
         const NamedPreset* p = FindPreset(settings.presetName);
         return p ? p->params : kCustomDefaults;
     }
+
+    // ---- Per-game settings ----
+
+    // The process of the game being shown, or 0. Only the OpenXR layer runs inside the game; for the other sources SteamVR
+    // says which game it is.
+    DWORD GameProcess() {
+        if (source_ == Source::None) return 0;
+        if (source_ == Source::Layer && producer_ == pox::Producer::Game) return producerPid_;
+        return steamvr_.TryConnect() ? steamvr_.SceneProcess() : 0;
+    }
+
+    // Notices which game is running, and saves what was changed while its own settings are in use. A game's settings stay
+    // until it closes or another one shows up, not just until its picture stops: loading screens can do that.
+    void TrackGame() {
+        const uint64_t now = GetTickCount64();
+        if (now - lastGameCheckMs_ < 500) return;
+        lastGameCheckMs_ = now;
+        SaveChanges();
+        const DWORD pid = GameProcess();
+        if (pid && pid != gamePid_) {
+            const std::wstring exe = pox::ProcessExeNameAsWritten(pid);
+            if (!exe.empty()) EnterGame(pid, exe);
+        } else if (gamePid_ && pid != gamePid_ && pox::ProcessExeNameAsWritten(gamePid_) != game_.Exe()) {
+            LeaveGame();
+            UpdateTitle();
+        }
+    }
+
+    void EnterGame(DWORD pid, const std::wstring& exe) {
+        LeaveGame();
+        gamePid_ = pid;
+        game_ = pox::GameProfile(ReadyMadeProfilesDir(), OwnProfilesDir(), exe);
+        if (game_.InUse()) UseGameSettings();
+        UpdateTitle();
+    }
+
+    void LeaveGame() {
+        UseGeneralSettings();
+        gamePid_ = 0;
+        game_ = {};
+    }
+
+    void UseGameSettings() {
+        general_ = settings;
+        game_.Apply(&settings);
+        if (!KnownPreset(settings.presetName)) settings.presetName = general_.presetName;  // someone else's saved preset
+        savedLook_ = settings;
+        usingGameSettings_ = true;
+        stabilizer_.Reset();
+    }
+
+    void UseGeneralSettings() {
+        if (!usingGameSettings_) return;
+        SaveGameChanges();
+        static_cast<pox::GameLook&>(settings) = general_;
+        if (!KnownPreset(settings.presetName)) settings.presetName = L"Strong";  // deleted meanwhile
+        usingGameSettings_ = false;
+        stabilizer_.Reset();
+    }
+
+    // Right away rather than on exit, so a crash or an update doesn't lose anything.
+    void SaveChanges() {
+        SaveGameChanges();
+        Settings s = settings;
+        if (usingGameSettings_) static_cast<pox::GameLook&>(s) = general_;
+        SaveSettings(s, &savedSettings_);
+    }
+
+    void SaveGameChanges() {
+        if (!usingGameSettings_) return;
+        const pox::IniLines changed = pox::ChangedLines(savedLook_, settings);
+        if (changed.empty()) return;
+        game_.Save(changed);
+        savedLook_ = settings;
+    }
+
+    // Swaps between the general settings and the game's own. The choice is kept for the next time. A game without its own
+    // starts with a copy of the general ones.
+    void SetGameSettings(bool on) {
+        if (!gamePid_ || on == usingGameSettings_) return;
+        if (on) {
+            if (!game_.Exists()) game_.Save(pox::LookLines(settings));
+            game_.SetInUse(true);
+            UseGameSettings();
+        } else {
+            UseGeneralSettings();
+            game_.SetInUse(false);
+        }
+    }
+
+    // This game's settings as text on the clipboard, to give to someone.
+    void CopyGameSettings() {
+        if (!usingGameSettings_) return;
+        pox::GameLook look = settings;
+        if (const NamedPreset* p = FindPreset(look.presetName); p && !p->builtIn) {  // nobody else has this preset
+            look.presetName = kCustomName;
+            look.custom = p->params;
+        }
+        SetStatus(PutText(game_.Text(look, general_)) ? L"Copied, ready to paste" : L"Couldn't copy");
+    }
+
+    // And settings someone else copied. They say themselves which game they're for; it needn't be the one running.
+    void PasteGameSettings() {
+        const pox::PastedProfile pasted = pox::ReadPasted(TakeText());
+        if (!pasted.Ok()) {
+            SetStatus(L"No game settings copied");
+            return;
+        }
+        const bool forThisGame = gamePid_ && pox::HasName(pasted.exes, game_.Exe());
+        if (forThisGame) SaveGameChanges();
+        pox::GameProfile target(ReadyMadeProfilesDir(), OwnProfilesDir(), forThisGame ? game_.Exe() : pasted.exes[0]);
+        if (target.HasOwn() && !Confirm(L"Replace your own settings for \"" + target.Name() + L"\"?")) return;
+        if (forThisGame) UseGeneralSettings();
+        target.Replace(pasted);
+        if (forThisGame) {
+            game_ = pox::GameProfile(ReadyMadeProfilesDir(), OwnProfilesDir(), game_.Exe());
+            UseGameSettings();
+            UpdateTitle();
+        }
+        SetStatus(forThisGame ? L"Pasted" : L"Saved for " + pasted.name);
+    }
+
+    // The clipboard, or a file in its place during tests, which mustn't touch what the user has copied.
+    bool PutText(const std::wstring& text) {
+        if (TestSettingsDir().empty()) return pox::CopyText(hwnd_, text);
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, (TestSettingsDir() + L"\\clipboard.txt").c_str(), L"w, ccs=UTF-8") != 0 || !f) return false;
+        for (wchar_t c : text)
+            if (c != L'\r') fputwc(c, f);
+        fclose(f);
+        return true;
+    }
+    std::wstring TakeText() {
+        if (TestSettingsDir().empty()) return pox::PasteText(hwnd_);
+        std::wstring text;
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, (TestSettingsDir() + L"\\clipboard.txt").c_str(), L"r, ccs=UTF-8") != 0 || !f) return text;
+        for (wint_t c; (c = fgetwc(f)) != WEOF;) text += static_cast<wchar_t>(c);
+        fclose(f);
+        return text;
+    }
+
+    bool KnownPreset(const std::wstring& name) const { return name == kCustomName || FindPreset(name); }
 
     // A separate window, so it isn't in the image OBS Game Capture records.
     void CreatePanel(HINSTANCE instance) {
@@ -315,6 +441,8 @@ private:
             s.status = L"Waiting for a game";
         }
 
+        s.game = game_.Name();
+        s.gameSettings = usingGameSettings_;
         s.custom = settings.presetName == kCustomName;
         s.preset = static_cast<int>(presets_.size());  // Custom is listed last
         for (size_t i = 0; i < presets_.size(); ++i) {
@@ -453,6 +581,9 @@ private:
             case Cmd::ShowOverlays: settings.showOverlays = on; break;
             case Cmd::MirrorFallback: settings.mirrorFallback = on; break;
             case Cmd::OutputSize: SetOutputSize(index); break;
+            case Cmd::GameSettings: SetGameSettings(on); break;
+            case Cmd::CopyGame: CopyGameSettings(); return;
+            case Cmd::PasteGame: PasteGameSettings(); return;
             case Cmd::Fullscreen: ToggleFullscreen(); break;
             case Cmd::Closed: settings.panelVisible = false; return;
             default: return;
@@ -632,13 +763,14 @@ private:
             if (!EnsureDevice(luid)) return;
             if (!steamvr_.Connected() && !steamvr_.TryConnect()) return;  // a device change reconnects
             pox::SteamVrSource::Frame frame{};
-            if (!steamvr_.Next(device_.Get(), context_.Get(), settings.eye, settings.poseMode, &frame)) {
+            if (!steamvr_.Next(device_.Get(), context_.Get(), settings.eye, settings.bothEyes, settings.poseMode, &frame)) {
                 if (!steamvr_.Connected()) SetSource(Source::None);
                 return;
             }
             SetSource(Source::Mirror);
             info = frame.info;
             srv = frame.srv;
+            if (info.hasOther) otherSrv = frame.otherSrv;
         }
         if (!EnsureTarget() || width_ == 0 || height_ == 0) return;
         cleared_ = false;
@@ -745,6 +877,7 @@ private:
             case 'S': settings.symmetric = !settings.symmetric; break;
             case 'G': settings.gammaFix = !settings.gammaFix; break;
             case 'B': settings.fillEdges = !settings.fillEdges; break;
+            case 'X': SetGameSettings(!usingGameSettings_); break;
             case 'P':
                 settings.poseMode = settings.poseMode == pox::MirrorPoseMode::Latest ? pox::MirrorPoseMode::RenderPose : pox::MirrorPoseMode::Latest;
                 break;
@@ -800,6 +933,12 @@ private:
     std::wstring message_;
     uint64_t messageUntilMs_ = 0;
     FILE* log_ = nullptr;
+    DWORD gamePid_ = 0;                // the game being shown
+    pox::GameProfile game_;            // and its settings, if it has any
+    bool usingGameSettings_ = false;   // `settings` holds this game's; the general ones wait in general_
+    pox::GameLook general_, savedLook_;
+    pox::IniLines savedSettings_;
+    uint64_t lastGameCheckMs_ = 0;
     DWORD compositorPid_ = 0;
     uint64_t lastCompositorCheckMs_ = 0;
     bool cleared_ = false;

@@ -206,7 +206,7 @@ int wmain(int argc, wchar_t** argv) {
 
     for (;;) {
         pox::SteamVrSource::Frame frame{};
-        if (!vr.Next(device.Get(), ctx.Get(), 0, pox::MirrorPoseMode::Latest, &frame)) {
+        if (!vr.Next(device.Get(), ctx.Get(), 0, false, pox::MirrorPoseMode::Latest, &frame)) {
             if (!vr.Connected()) break;
             if (Now() > firstFrameDeadline && !started) break;
             Sleep(1);

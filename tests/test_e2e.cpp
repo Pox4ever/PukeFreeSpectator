@@ -5,10 +5,13 @@
 #include <wrl/client.h>
 
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 #include "../src/common/data_dir.h"
 #include "../src/viewer/capture_reader.h"
+#include "../src/viewer/clipboard.h"
+#include "../src/viewer/game_profiles.h"
 #include "../src/viewer/warp_renderer.h"
 #include "world_scene.h"
 
@@ -1345,6 +1348,111 @@ static void TestSettingsCarryOver() {
     RemoveDirectoryW(local.c_str());
 }
 
+// A game's own settings: the ready-made profile applies, the player's changes win over it, and only they are written.
+static void TestGameProfiles() {
+    puts("-- game profiles");
+    wchar_t temp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring root = std::wstring(temp) + L"pox_profiles_test_" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring ready = root + L"\\ready", own = root + L"\\own";
+    CreateDirectoryW(root.c_str(), nullptr);
+    CreateDirectoryW(ready.c_str(), nullptr);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, (ready + L"\\Some Game.ini").c_str(), L"wb") == 0 && f) {
+        fputs("; a comment\n[game]\nname=Some Game\nexe=Launcher.exe, SomeGame-Win64-Shipping.exe\n[settings]\nsymmetric=0\ncustomCrop=oops\nnewerSetting=7\n", f);
+        fclose(f);
+    }
+    const auto load = [&](const wchar_t* exe) { return pox::GameProfile(ready, own, exe); };
+    CHECK(!load(L"Other.exe").Exists() && !load(L"Other.exe").InUse());
+    CHECK(load(L"My_Game-Win64-Shipping.exe").Name() == L"My_Game");
+
+    pox::GameLook general;
+    general.presetName = L"Wide";
+    general.gammaFix = true;
+    pox::GameProfile p = load(L"somegame-win64-shipping.EXE");
+    CHECK(p.InUse() && p.Name() == L"Some Game");
+    pox::GameLook look = general;
+    p.Apply(&look);
+    CHECK(!look.symmetric && look.gammaFix && look.presetName == L"Wide");  // only what it lists
+    CHECK(look.custom.cropDeg == general.custom.cropDeg);                  // a bad number is skipped
+
+    pox::GameLook changed = look;
+    changed.fillEdges = false;
+    const pox::IniLines lines = pox::ChangedLines(look, changed);
+    CHECK(lines.size() == 1 && lines[0].first == L"fillEdges" && lines[0].second == L"0");
+    p.Save(lines);
+    general.presetName = L"Mild";  // a later general change still reaches this game
+    look = general;
+    load(L"SomeGame-Win64-Shipping.exe").Apply(&look);
+    CHECK(!look.symmetric && !look.fillEdges && look.presetName == L"Mild");
+
+    changed = look;
+    changed.presetName = L"Custom";
+    CHECK(pox::ChangedLines(look, changed).size() == 5);  // Custom comes with its four numbers
+
+    p.SetInUse(false);
+    CHECK(load(L"SomeGame-Win64-Shipping.exe").Exists() && !load(L"SomeGame-Win64-Shipping.exe").InUse());
+
+    // A game without a ready-made one, and a name with an accent.
+    pox::GameProfile fresh = load(L"J\u00F6rd.exe");
+    look = pox::GameLook{};
+    look.presetName = L"Su\u00E3ve";
+    look.bothEyes = false;
+    fresh.Save(pox::LookLines(look));
+    pox::GameLook back;
+    load(L"J\u00F6rd.exe").Apply(&back);
+    CHECK(load(L"J\u00F6rd.exe").InUse() && back.presetName == look.presetName && !back.bothEyes);
+
+    // Copied as text and pasted by someone else, chat clutter and all.
+    general = pox::GameLook{};
+    general.gammaFix = true;
+    const std::wstring text = load(L"J\u00F6rd.exe").Text(look, general);
+    CHECK(pox::ParseProfile(text).size() == 5);  // name, exe, the preset, both eyes, and gamma as it differs from theirs
+    look.presetName = L"Custom";
+    look.custom.deadZoneDeg = 12.5f;
+    const pox::PastedProfile pasted = pox::ReadPasted(L"try this:\n```ini\n" + load(L"J\u00F6rd.exe").Text(look, general) + L"```\nhave fun");
+    CHECK(pasted.Ok() && pasted.name == L"J\u00F6rd" && pasted.settings.size() == 7);
+    load(L"J\u00F6rd.exe").Replace(pasted);
+    back = general;
+    load(L"j\u00F6rd.exe").Apply(&back);
+    CHECK(back.presetName == L"Custom" && back.custom.deadZoneDeg == 12.5f && !back.bothEyes && !back.gammaFix);
+    // Nothing useful, or an exe name that would write somewhere else.
+    for (const wchar_t* bad : {L"", L"hello", L"[game]\nname=A\n[settings]\nsymmetric=0", L"[game]\nexe=a.exe\n[settings]\nsymmetric=maybe\npresetName=Mine",
+                               L"[game]\nexe=..\\..\\a.exe, C:\\b.exe, c.dll, ..exe\n[settings]\nsymmetric=0"})
+        CHECK(!pox::ReadPasted(bad).Ok());
+
+    for (const std::wstring& file : {ready + L"\\Some Game.ini", own + L"\\somegame-win64-shipping.ini", own + L"\\J\u00F6rd.ini"}) CHECK(DeleteFileW(file.c_str()));
+    RemoveDirectoryW(ready.c_str());
+    RemoveDirectoryW(own.c_str());
+    CHECK(RemoveDirectoryW(root.c_str()));
+}
+
+// In a window station of its own, which has its own clipboard, so what the user has copied stays. A thread keeps the
+// station it started with, so that takes a new thread put on a desktop there. It writes nothing unless the clipboard
+// really is another one: their change counters differ. Windows keeps that station between runs, with what's on it.
+static void TestClipboard() {
+    puts("-- clipboard");
+    const DWORD users = GetClipboardSequenceNumber();
+    HWINSTA before = GetProcessWindowStation();
+    HWINSTA own = CreateWindowStationW(nullptr, 0, WINSTA_ALL_ACCESS, nullptr);
+    CHECK(own && SetProcessWindowStation(own));
+    if (own && GetProcessWindowStation() == own) {
+        HDESK desk = CreateDesktopW(L"pox_test", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+        std::thread([&] {
+            const bool apart = desk && SetThreadDesktop(desk) && GetClipboardSequenceNumber() != users;
+            CHECK(apart);
+            if (!apart) return;
+            CHECK(pox::CopyText(nullptr, L"other") && pox::PasteText(nullptr) == L"other");
+            CHECK(pox::CopyText(nullptr, L"J\u00F6rd\r\nsymmetric=0"));
+            CHECK(pox::PasteText(nullptr) == L"J\u00F6rd\r\nsymmetric=0");
+        }).join();
+        if (desk) CloseDesktop(desk);
+        SetProcessWindowStation(before);
+    }
+    if (own) CloseWindowStation(own);
+    CHECK(GetClipboardSequenceNumber() == users);
+}
+
 static void TestDisabledGame(fake::Layer& l) {
     puts("-- disabled game: every call is forwarded untouched");
     SetEnvironmentVariableW(L"POX_STABILIZER_FORCE_OFF", L"1");
@@ -1418,6 +1526,8 @@ int wmain(int argc, wchar_t** argv) {
     TestMaskFill(adapter.Get());
     TestBlackShadows(adapter.Get());
     TestSettingsCarryOver();
+    TestGameProfiles();
+    TestClipboard();
 
     printf(failures ? "test_e2e: %d FAILED\n" : "test_e2e: all passed\n", failures);
     return failures ? 1 : 0;

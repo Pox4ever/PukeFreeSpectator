@@ -1,0 +1,13 @@
+# Checks game profiles that people send in.
+name: Game profiles
+on:
+  pull_request:
+    paths: ['profiles/**', 'tests/test_profiles.ps1']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: powershell -ExecutionPolicy Bypass -File tests\test_profiles.ps1

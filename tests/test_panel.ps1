@@ -27,8 +27,9 @@ public static class U {
 "@
 [U]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 $env:POX_VIEWER_TEST_DIR = $Settings; $env:POX_CAPTURE_TEST_SUFFIX = '.paneltest'; $env:POX_VIEWER_TEST_CAPTURABLE_PANEL = '1'
-$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed') { $cmd[$n] = $i; $i++ }
+$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame') { $cmd[$n] = $i; $i++ }
 $script:fail = 0
+$checkProfiles = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'test_profiles.ps1'
 function Win($class) { $h = [IntPtr]::Zero; while (($h = [U]::FindWindowExW([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) { $q = 0; [U]::GetWindowThreadProcessId($h, [ref]$q) | Out-Null; if ($q -eq $script:p.Id) { return $h } } }
 function Start-It { $script:p = Start-Process $Exe -PassThru; Start-Sleep -Seconds 2; $script:panel = Win 'PoxVrControls'; $script:main = Win 'PoxVrViewer' }
 function Stop-It { [U]::PostMessageW($script:main, 0x10, 0, 0) | Out-Null; if (-not $script:p.WaitForExit(8000)) { 'did not exit'; $script:fail++; $script:p.Kill() } }
@@ -40,7 +41,7 @@ function Ini($k) { $m = Select-String -Path "$Settings\viewer.ini" -Pattern "^$k
 function Check($what, $ok) { if (-not $ok) { "FAIL $what"; $script:fail++ } }
 $names = @{ BothEyes='bothEyes'; AlignSeam='alignSeam'; UndoVignette='undoVignette'; Upright='keepUpright'; Symmetric='symmetric'; Gamma='gammaFix'; FillEdges='fillEdges'; Compositor='compositorCapture'; ShowOverlays='showOverlays'; MirrorFallback='useMirror' }
 
-Remove-Item "$Settings\*" -Force -ErrorAction SilentlyContinue
+Remove-Item "$Settings\*" -Recurse -Force -ErrorAction SilentlyContinue
 "-- every switch, one by one"
 Start-It; Stop-It; $before = @{}; foreach ($n in $names.Keys) { $before[$n] = Ini $names[$n] }
 Start-It
@@ -94,5 +95,59 @@ Start-It; Start-Sleep -Seconds 4; Shot 'live'
 $t = New-Object Text.StringBuilder 200; "  main title: " + (Get-Process -Id $script:p.Id).MainWindowTitle
 $m = $script:panel; $script:panel = $script:main; Shot 'main'; $script:panel = $m
 Stop-It; if (-not $g.HasExited) { $g.Kill() }
+"-- a game's own settings: ready-made, changed, switched off, and for a game without any"
+function Own($k) { $f = "$Settings\profiles\fake_game.ini"; if (Test-Path $f) { $m = Select-String -Path $f -Pattern "^$k=(.*)$"; if ($m) { $m.Matches[0].Groups[1].Value } } }
+function Start-Game { $script:g = Start-Process "$b\fake_game.exe" -ArgumentList "`"$b\pox_layer.dll`" 60" -PassThru -WindowStyle Hidden; Start-Sleep -Seconds 4 }
+function Stop-Game { if (-not $script:g.HasExited) { $script:g.Kill() }; $script:g.WaitForExit(); Start-Sleep -Milliseconds 2500 }
+Remove-Item "$Settings\*" -Recurse -Force
+New-Item -ItemType Directory -Force "$Settings\readymade" | Out-Null
+"[game]`nname=Fake Game`nexe=Fake_Game.exe`n[settings]`nsymmetric=0`npresetName=Mild" | Set-Content "$Settings\readymade\Anything.ini" -Encoding ascii
+Start-It
+Check 'no game card without a game' ((Where-Is 'GameSettings' 0) -eq -1)
+Start-Game
+$t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "ready-made profile used: $t" ($t -like '*| Mild |*')
+Check 'game card shown' ((Where-Is 'GameSettings' 0) -ne -1); Shot 'game_own'
+Click 'Gamma' | Out-Null; Start-Sleep -Milliseconds 800
+Check "change kept for the game, and only that: gamma '$(Own gammaFix)', preset '$(Own presetName)'" ((Own 'gammaFix') -eq '1' -and -not (Own 'presetName'))
+Click 'CopyGame' | Out-Null; New-Item -ItemType Directory -Force "$Settings\copied" | Out-Null
+Copy-Item "$Settings\clipboard.txt" "$Settings\copied\Fake Game.ini"; Shot 'game_copied'
+Check 'the copied text passes the check for profiles' (-not (& $checkProfiles -Dir "$Settings\copied" | Select-String 'FAIL'))
+$text = "look:`n" + [IO.File]::ReadAllText("$Settings\clipboard.txt").Replace('presetName=Mild', 'presetName=Narrow')
+[IO.File]::WriteAllText("$Settings\clipboard.txt", $text); Click 'PasteGame' | Out-Null
+$t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "pasted settings used at once: $t" ($t -like '*| Narrow |*' -and (Own 'presetName') -eq 'Narrow')
+[IO.File]::WriteAllText("$Settings\clipboard.txt", "[game]`nname=Other`nexe=Other.exe`n[settings]`nsymmetric=0"); Click 'PasteGame' | Out-Null
+$t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "another game's are kept for later: $t" ($t -like '*| Narrow |*' -and (Test-Path "$Settings\profiles\Other.ini"))
+[IO.File]::WriteAllText("$Settings\clipboard.txt", 'not settings'); Click 'PasteGame' | Out-Null; Shot 'game_badpaste'
+Click 'Preset' 1 | Out-Null
+Stop-Game
+$t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "general settings back after the game: $t" ($t -like '*| Strong |*')
+Check 'card gone with the game' ((Where-Is 'GameSettings' 0) -eq -1)
+Start-Game
+Click 'GameSettings' 0 | Out-Null; $t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "swapped to general: $t" ((Own 'use') -eq '0' -and $t -like '*| Strong |*'); Shot 'game_general'
+Click 'Symmetric' | Out-Null; Start-Sleep -Milliseconds 800
+Check "a general change is saved at once, not in the game's: $(Ini symmetric), '$(Own symmetric)'" ((Ini 'symmetric') -eq '0' -and (Own 'symmetric') -ne '1')
+Click 'Symmetric' | Out-Null
+Key 0x58; $t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "X swaps to the game's: $t" ($t -like '*| Mild |*')
+Key 0x58; $t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "X swaps back: $t" ($t -like '*| Strong |*')
+Click 'GameSettings' 1 | Out-Null; $t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "and to the game's again: $t" ((Own 'use') -eq '1' -and $t -like '*| Mild |*')
+Stop-It
+Check "the game's settings stayed out of the general ones: gamma $(Ini gammaFix), symmetric $(Ini symmetric), $(Ini presetName)" ((Ini 'gammaFix') -eq '0' -and (Ini 'symmetric') -eq '1' -and (Ini 'presetName') -eq 'Strong')
+Remove-Item "$Settings\readymade\*", "$Settings\profiles\*"
+Start-It; Start-Sleep -Seconds 2
+Check 'off for a game without a profile' (-not (Test-Path "$Settings\profiles\fake_game.ini"))
+Click 'GameSettings' 1 | Out-Null
+Check 'choosing its own starts one from the current settings' ((Own 'use') -eq '1' -and (Own 'presetName') -eq 'Strong' -and (Own 'exe') -eq 'fake_game.exe')
+"-- pasting never touches the general settings"
+function General { (Get-Content "$Settings\viewer.ini" | Where-Object { $_ -notlike 'panelVisible*' }) -join '|' }
+Click 'GameSettings' 0 | Out-Null; Start-Sleep -Milliseconds 800; $general = General
+$paste = "[game]`nname=Fake Game`nexe=fake_game.exe`n[settings]`npresetName=Custom`ncustomDeadZone=2500`ncustomCrop=300`nsymmetric=0`nfillEdges=0`ngammaFix=1`nbothEyes=0"
+[IO.File]::WriteAllText("$Settings\clipboard.txt", $paste.Replace('fake_game.exe', 'Elsewhere.exe')); Click 'PasteGame' | Out-Null; Start-Sleep -Milliseconds 800
+$t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "another game's, with General chosen: $t" ((General) -eq $general -and $t -like '*| Strong |*' -and (Own 'use') -eq '0')
+[IO.File]::WriteAllText("$Settings\clipboard.txt", $paste); Click 'PasteGame' | Out-Null; Start-Sleep -Milliseconds 800
+$t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "this game's, with General chosen, shows the game's own: $t" ((General) -eq $general -and $t -like '*| Custom |*' -and (Own 'customDeadZone') -eq '2500')
+Key 0x58; Start-Sleep -Milliseconds 800; Shot 'game_general_after_paste'
+$t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "General is as it was: $t" ((General) -eq $general -and $t -like '*| Strong |*')
+Stop-It; Check 'also after closing' ((General) -eq $general); Stop-Game
+Check 'the profiles in the project are fine' (-not (& $checkProfiles | Select-String 'FAIL'))
 "Pictures: $Dir"
 if ($script:fail) { "test_panel: $($script:fail) FAILED"; exit 1 } else { 'test_panel: all passed' }

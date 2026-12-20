@@ -21,6 +21,9 @@ cl %CFLAGS% "%ROOT%src\viewer\viewer.cpp" /Fe"%OUT%\pox_viewer_new.exe" /link /S
 del /q "%OUT%\pox_viewer_old*.exe" >nul 2>nul
 if exist "%OUT%\pox_viewer.exe" ren "%OUT%\pox_viewer.exe" "pox_viewer_old%RANDOM%.exe"
 copy /y "%OUT%\pox_viewer_new.exe" "%OUT%\pox_viewer.exe" >nul || exit /b 1
+if not exist "%OUT%\profiles" mkdir "%OUT%\profiles"
+del /q "%OUT%\profiles\*.ini" >nul 2>nul
+copy /y "%ROOT%profiles\*.ini" "%OUT%\profiles\" >nul || exit /b 1
 
 cl %CFLAGS% "%ROOT%tests\test_stabilizer.cpp" /Fe"%OUT%\test_stabilizer.exe" || exit /b 1
 cl %CFLAGS% "%ROOT%tests\test_e2e.cpp" /Fe"%OUT%\test_e2e.exe" /link d3d11.lib d3d12.lib dxgi.lib d3dcompiler.lib user32.lib || exit /b 1

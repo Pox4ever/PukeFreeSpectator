@@ -39,6 +39,13 @@ Controls: T shows or hides the controls panel. The presets (Wide, Narrow, Mild, 
 "Off" shows your head movement unchanged. In the panel you can pick your dominant eye, use both eyes for a wider view,
 blur-fill the black edges that appear when you turn fast, and set the output size for OBS.
 
+Settings per game: a new game uses your general settings. While it runs, the panel shows its name with two buttons,
+"General settings" and "This game's own"; press X to swap between them and compare. The game's own start as a copy of
+the general ones. Changes are saved at once, to whichever of the two is chosen, and that choice is used the next time
+you play. Some games come with their own settings ready-made. Your main eye and the
+output size are the same for every game. "Copy" puts a game's settings on the clipboard as text, to send to someone else;
+to use settings you got, copy their text and press "Paste".
+
 OBS: add a "Window Capture" (or "Game Capture") of the PukeFreeSpectator window.
 
 

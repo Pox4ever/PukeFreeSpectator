@@ -47,6 +47,7 @@ That makes `dist\PukeFreeSpectator-<date>.zip`. Extract it and run `Install.cmd`
 | `src/layer` | OpenXR layer: captures OpenXR games from inside the game |
 | `src/compositor` | DLL loaded into SteamVR's compositor: captures any other SteamVR game |
 | `src/capture_driver` | SteamVR driver add-on for Quest through Virtual Desktop |
+| `profiles` | Ready-made settings per game; [how to use and share them](profiles/README.md) |
 | `tests` | Tests, fake games, and `capture_probe` for measuring a live game |
 | `tools/lab` | Scripts that analyze what `capture_probe` records |
 | `docs` | How it was worked out, with measurements |

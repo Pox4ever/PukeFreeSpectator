@@ -1,4 +1,4 @@
-// The executable name of a process, lower case ("vrserver.exe"), or empty if it can't be read.
+// The executable name of a process, or empty if it can't be read.
 #pragma once
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -10,7 +10,7 @@
 
 namespace pox {
 
-inline std::wstring ProcessExeName(DWORD pid) {
+inline std::wstring ProcessExeNameAsWritten(DWORD pid) {
     if (!pid) return {};
     HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!p) return {};
@@ -20,7 +20,12 @@ inline std::wstring ProcessExeName(DWORD pid) {
     CloseHandle(p);
     if (!ok) return {};
     std::wstring name = path;
-    name = name.substr(name.find_last_of(L"\\/") + 1);
+    return name.substr(name.find_last_of(L"\\/") + 1);
+}
+
+// The same in lower case ("vrserver.exe"), for comparing.
+inline std::wstring ProcessExeName(DWORD pid) {
+    std::wstring name = ProcessExeNameAsWritten(pid);
     for (wchar_t& c : name) c = static_cast<wchar_t>(std::towlower(c));
     return name;
 }

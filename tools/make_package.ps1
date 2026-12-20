@@ -30,6 +30,7 @@ $files = [ordered]@{
     'Collect-Logs.cmd'                                             = Join-Path $packaging 'Collect-Logs.cmd'
     'Capture driver (Quest + Virtual Desktop only).cmd'           = Join-Path $packaging 'Capture driver (Quest + Virtual Desktop only).cmd'
 }
+foreach ($p in Get-ChildItem (Join-Path $root 'profiles') -Filter *.ini) { $files["files\profiles\$($p.Name)"] = $p.FullName }
 foreach ($k in $files.Keys) { if (-not (Test-Path -LiteralPath $files[$k])) { throw "Missing $($files[$k]). Run build.cmd first." } }
 
 # The binaries must be the build's newest: a viewer still running from build\ can leave pox_viewer.exe older than

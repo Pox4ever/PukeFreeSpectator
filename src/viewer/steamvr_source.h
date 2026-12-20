@@ -38,8 +38,8 @@ public:
     bool TryConnect() {
         if (system_) return true;
         const uint64_t now = GetTickCount64();
-        if (now - lastAttemptMs_ < 2000) return false;
-        lastAttemptMs_ = now;
+        if (now < nextAttemptMs_) return false;
+        nextAttemptMs_ = now + 2000;
         if (!LoadApi()) return false;
         vr::EVRInitError error = vr::VRInitError_None;
         init_(&error, vr::VRApplication_Background, "");
@@ -52,6 +52,9 @@ public:
         }
         return true;
     }
+
+    // The game SteamVR is showing, or 0. Call it now and then while connected: it also answers SteamVR's request to quit.
+    DWORD SceneProcess() { return system_ && PumpEvents() ? compositor_->GetCurrentSceneFocusProcess() : 0; }
 
     bool AdapterLuid(LUID* out) {
         if (!system_) return false;
@@ -70,10 +73,11 @@ public:
     struct Frame {
         FrameInfo info;
         ID3D11ShaderResourceView* srv;
+        ID3D11ShaderResourceView* otherSrv;  // the other eye, if info.hasOther
     };
 
-    // Copies the current mirror image for one eye. Returns false if SteamVR has none yet.
-    bool Next(ID3D11Device* device, ID3D11DeviceContext* ctx, int eye, MirrorPoseMode poseMode, Frame* out) {
+    // Copies the current mirror image of the main eye, and of the other one if asked. Returns false if SteamVR has none yet.
+    bool Next(ID3D11Device* device, ID3D11DeviceContext* ctx, int eye, bool bothEyes, MirrorPoseMode poseMode, Frame* out) {
         if (!system_) return false;
         if (!PumpEvents()) return false;
         // One image, one pose. Warping the same image again with a newer pose would add jitter.
@@ -87,26 +91,13 @@ public:
         }
         const uint64_t now = GetTickCount64();
         // Reopen now and then: SteamVR swaps the texture when its render resolution changes.
-        if (device != device_ || eye != eye_ || now - lastOpenMs_ > 2000) ReleaseMirror();
-        if (!mirrorSrv_) {
-            void* srv = nullptr;
-            const auto e = compositor_->GetMirrorTextureD3D11(eye == 0 ? vr::Eye_Left : vr::Eye_Right, device, &srv);
-            if (e != vr::VRCompositorError_None || !srv) return false;
-            mirrorSrv_ = static_cast<ID3D11ShaderResourceView*>(srv);
+        if (device != device_ || now - lastOpenMs_ > 2000) {
+            ReleaseMirror();
             device_ = device;
-            eye_ = eye;
             lastOpenMs_ = now;
-            Microsoft::WRL::ComPtr<ID3D11Resource> res;
-            mirrorSrv_->GetResource(&res);
-            res.As(&mirrorTex_);
-            res.As(&keyedMutex_);
         }
-        if (!mirrorTex_ || !EnsureLocal(device)) return false;
-
-        const bool locked = keyedMutex_ && SUCCEEDED(keyedMutex_->AcquireSync(0, 5));
-        if (keyedMutex_ && !locked) return false;
-        ctx->CopyResource(local_.Get(), mirrorTex_.Get());
-        if (locked) keyedMutex_->ReleaseSync(0);
+        if (!CopyEye(device, ctx, eye)) return false;
+        const bool haveOther = bothEyes && CopyEye(device, ctx, eye ^ 1);
 
         vr::HmdMatrix34_t head{};
         if (poseMode == MirrorPoseMode::RenderPose) {
@@ -119,29 +110,25 @@ public:
             if (!pose.bPoseIsValid) return false;
             head = pose.mDeviceToAbsoluteTracking;
         }
-        const Quat headQ = QuatFromMatrix(head);
-        const Quat eyeQ = QuatFromMatrix(system_->GetEyeToHeadTransform(eye == 0 ? vr::Eye_Left : vr::Eye_Right));
-        const Quat q = Normalize(Mul(headQ, eyeQ));
-        float left = -1, right = 1, top = -1, bottom = 1;
-        system_->GetProjectionRaw(eye == 0 ? vr::Eye_Left : vr::Eye_Right, &left, &right, &top, &bottom);
-
+        const EyeView main = ViewOf(head, eye);
         FrameInfo& f = out->info;
         f = {};
-        f.orientation[0] = q.x;
-        f.orientation[1] = q.y;
-        f.orientation[2] = q.z;
-        f.orientation[3] = q.w;
-        f.tanLeft = left;
-        f.tanRight = right;
-        // OpenVR's names are swapped: "bottom" is the up tangent and "top" the down one (see pox_compositor.cpp).
-        f.tanUp = bottom;
-        f.tanDown = top;
-        f.uMax = f.vMax = 1.0f;
+        for (int i = 0; i < 4; ++i) f.orientation[i] = main.orientation[i];
+        for (int i = 0; i < 3; ++i) f.position[i] = main.position[i];
+        f.tanLeft = main.tanLeft;
+        f.tanRight = main.tanRight;
+        f.tanUp = main.tanUp;
+        f.tanDown = main.tanDown;
+        f.uMax = main.uMax;
+        f.vMax = main.vMax;
+        f.hasOther = haveOther;
+        if (haveOther) f.other = ViewOf(head, eye ^ 1);
         f.fenceValue = timing.m_nFrameIndex;  // not a fence on this path; only used by the diagnostic log
         // Our own clock: the timing struct's system time was seen jumping by thousands of seconds, which
         // made the stabilizer snap.
         f.displayTimeNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        out->srv = localSrv_.Get();
+        out->srv = mirrors_[eye].localSrv.Get();
+        out->otherSrv = haveOther ? mirrors_[eye ^ 1].localSrv.Get() : nullptr;
         return true;
     }
 
@@ -167,8 +154,7 @@ public:
 
     void Shutdown() {
         ReleaseMirror();
-        localSrv_.Reset();
-        local_.Reset();
+        for (Mirror& m : mirrors_) m = {};
         if (system_ && shutdown_) shutdown_();
         system_ = nullptr;
         compositor_ = nullptr;
@@ -211,45 +197,102 @@ private:
             if (event.eventType == vr::VREvent_Quit) {
                 system_->AcknowledgeQuit_Exiting();
                 Shutdown();
+                nextAttemptMs_ = GetTickCount64() + 10000;  // don't connect again to a SteamVR that's closing
                 return false;
             }
         }
         return true;
     }
 
-    bool EnsureLocal(ID3D11Device* device) {
+    // One eye's mirror: SteamVR's texture, and our copy of it.
+    struct Mirror {
+        ID3D11ShaderResourceView* srv = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyedMutex;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> local;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> localSrv;
+    };
+
+    bool CopyEye(ID3D11Device* device, ID3D11DeviceContext* ctx, int eye) {
+        Mirror& m = mirrors_[eye];
+        if (!m.srv) {
+            void* srv = nullptr;
+            const auto e = compositor_->GetMirrorTextureD3D11(eye == 0 ? vr::Eye_Left : vr::Eye_Right, device, &srv);
+            if (e != vr::VRCompositorError_None || !srv) return false;
+            m.srv = static_cast<ID3D11ShaderResourceView*>(srv);
+            Microsoft::WRL::ComPtr<ID3D11Resource> res;
+            m.srv->GetResource(&res);
+            res.As(&m.tex);
+            res.As(&m.keyedMutex);
+        }
+        if (!m.tex || !EnsureLocal(device, m)) return false;
+        if (m.keyedMutex && m.keyedMutex->AcquireSync(0, 5) != S_OK) return false;
+        ctx->CopyResource(m.local.Get(), m.tex.Get());
+        if (m.keyedMutex) m.keyedMutex->ReleaseSync(0);
+        return true;
+    }
+
+    // Where an eye is and what it sees, with the head at `head`.
+    EyeView ViewOf(const vr::HmdMatrix34_t& head, int eye) {
+        const vr::EVREye e = eye == 0 ? vr::Eye_Left : vr::Eye_Right;
+        const vr::HmdMatrix34_t toHead = system_->GetEyeToHeadTransform(e);
+        const Quat q = Normalize(Mul(QuatFromMatrix(head), QuatFromMatrix(toHead)));
+        EyeView v{};
+        v.orientation[0] = q.x;
+        v.orientation[1] = q.y;
+        v.orientation[2] = q.z;
+        v.orientation[3] = q.w;
+        for (int r = 0; r < 3; ++r) {
+            v.position[r] = head.m[r][3];
+            for (int c = 0; c < 3; ++c) v.position[r] += head.m[r][c] * toHead.m[c][3];
+        }
+        float left = -1, right = 1, top = -1, bottom = 1;
+        system_->GetProjectionRaw(e, &left, &right, &top, &bottom);
+        v.tanLeft = left;
+        v.tanRight = right;
+        // OpenVR's names are swapped: "bottom" is the up tangent and "top" the down one (see pox_compositor.cpp).
+        v.tanUp = bottom;
+        v.tanDown = top;
+        v.uMax = v.vMax = 1.0f;
+        return v;
+    }
+
+    bool EnsureLocal(ID3D11Device* device, Mirror& m) {
         D3D11_TEXTURE2D_DESC d{};
-        mirrorTex_->GetDesc(&d);
-        if (local_) {
+        m.tex->GetDesc(&d);
+        if (m.local) {
             D3D11_TEXTURE2D_DESC c{};
-            local_->GetDesc(&c);
+            m.local->GetDesc(&c);
             Microsoft::WRL::ComPtr<ID3D11Device> owner;
-            local_->GetDevice(&owner);
+            m.local->GetDevice(&owner);
             if (owner.Get() == device && c.Width == d.Width && c.Height == d.Height && c.Format == d.Format) return true;
         }
-        localSrv_.Reset();
-        local_.Reset();
+        m.localSrv.Reset();
+        m.local.Reset();
         D3D11_SHADER_RESOURCE_VIEW_DESC source{};
-        mirrorSrv_->GetDesc(&source);
+        m.srv->GetDesc(&source);
         d.MipLevels = 1;
         d.ArraySize = 1;
         d.Usage = D3D11_USAGE_DEFAULT;
         d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         d.CPUAccessFlags = 0;
         d.MiscFlags = 0;
-        if (FAILED(device->CreateTexture2D(&d, nullptr, &local_))) return false;
+        if (FAILED(device->CreateTexture2D(&d, nullptr, &m.local))) return false;
         D3D11_SHADER_RESOURCE_VIEW_DESC v{};
         v.Format = source.Format;
         v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         v.Texture2D.MipLevels = 1;
-        return SUCCEEDED(device->CreateShaderResourceView(local_.Get(), &v, &localSrv_));
+        return SUCCEEDED(device->CreateShaderResourceView(m.local.Get(), &v, &m.localSrv));
     }
 
+    // Keeps our copies.
     void ReleaseMirror() {
-        keyedMutex_.Reset();
-        mirrorTex_.Reset();
-        if (mirrorSrv_ && compositor_) compositor_->ReleaseMirrorTextureD3D11(mirrorSrv_);
-        mirrorSrv_ = nullptr;
+        for (Mirror& m : mirrors_) {
+            m.keyedMutex.Reset();
+            m.tex.Reset();
+            if (m.srv && compositor_) compositor_->ReleaseMirrorTextureD3D11(m.srv);
+            m.srv = nullptr;
+        }
     }
 
     using InitFn = uint32_t(VR_CALLTYPE*)(vr::EVRInitError*, vr::EVRApplicationType, const char*);
@@ -262,16 +305,11 @@ private:
     GetInterfaceFn getInterface_ = nullptr;
     vr::IVRSystem* system_ = nullptr;
     vr::IVRCompositor* compositor_ = nullptr;
-    ID3D11ShaderResourceView* mirrorSrv_ = nullptr;
+    Mirror mirrors_[2];
     ID3D11Device* device_ = nullptr;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> mirrorTex_;
-    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyedMutex_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> local_;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> localSrv_;
-    int eye_ = 0;
     uint32_t lastFrameIndex_ = 0;
     uint32_t lastFramePresents_ = 0;
-    uint64_t lastAttemptMs_ = 0;
+    uint64_t nextAttemptMs_ = 0;
     uint64_t lastOpenMs_ = 0;
 };
 

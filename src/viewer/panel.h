@@ -33,6 +33,7 @@ namespace pox {
 enum class PanelCmd {
     None, Preset, EditCopy, DeletePreset, Eye, BothEyes, AlignSeam, UndoVignette, Upright, Symmetric, Gamma, FillEdges,
     Compositor, ShowOverlays, MirrorFallback, OutputSize, Fullscreen, Slider, BackToDefaults, SavePreset, Closed,
+    GameSettings, CopyGame, PasteGame,
 };
 
 struct PanelState {
@@ -50,6 +51,8 @@ struct PanelState {
 
     Light light = Light::Waiting;
     std::wstring status;
+    std::wstring game;          // the running game's name, if it's known
+    bool gameSettings = false;  // showing its own settings rather than the general ones
     std::vector<Choice> presets;
     int preset = 0;
     std::wstring presetHint;
@@ -255,6 +258,18 @@ private:
         button(state_.fullscreen ? L"Window" : L"Fullscreen", PanelCmd::Fullscreen, inRight - 84, inRight, 28);
         y += 28;
         close(10);
+
+        if (!state_.game.empty()) {
+            open(state_.game.c_str(), L"X");
+            choices({{L"General settings", L""}, {L"This game's own", L""}}, state_.gameSettings, PanelCmd::GameSettings, 2);
+            y += 8;
+            items_.push_back({Kind::Text, {in, y, inRight - (state_.gameSettings ? 112 : 58), y + 26}, PanelCmd::None, 0,
+                              state_.gameSettings ? L"Changes stay with this game" : L"Changes count for other games too"});
+            if (state_.gameSettings) button(L"Copy", PanelCmd::CopyGame, inRight - 108, inRight - 58, 26);
+            button(L"Paste", PanelCmd::PasteGame, inRight - 52, inRight, 26);
+            y += 26;
+            close(10);
+        }
 
         open(L"Stabilization");
         choices(state_.presets, state_.preset, PanelCmd::Preset, 3);
