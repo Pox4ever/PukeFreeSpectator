@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <memory>
 #include <vector>
 #include "../../src/viewer/capture_reader.h"
 #include "../../src/viewer/warp_renderer.h"
@@ -114,6 +115,23 @@ static bool SavePng(const std::wstring& path, UINT w, UINT h, const uint8_t* rgb
     return true;
 }
 
+// A copy of the picture that no one writes over.
+static ComPtr<ID3D11ShaderResourceView> OwnCopy(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv) {
+    ComPtr<ID3D11Resource> r;
+    srv->GetResource(&r);
+    ComPtr<ID3D11Texture2D> t, copy;
+    r.As(&t);
+    D3D11_TEXTURE2D_DESC d{};
+    t->GetDesc(&d);
+    d.MiscFlags = 0; d.BindFlags = D3D11_BIND_SHADER_RESOURCE; d.Usage = D3D11_USAGE_DEFAULT; d.CPUAccessFlags = 0;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    srv->GetDesc(&sd);
+    ComPtr<ID3D11ShaderResourceView> out;
+    if (FAILED(dev->CreateTexture2D(&d, nullptr, &copy)) || FAILED(dev->CreateShaderResourceView(copy.Get(), &sd, &out))) return nullptr;
+    ctx->CopyResource(copy.Get(), t.Get());
+    return out;
+}
+
 static int Grab(const std::wstring& dir, int count, int ms) {
     pox::SharedMapping map;
     if (!map.Open()) { puts("no shared memory"); return 1; }
@@ -128,14 +146,31 @@ static int Grab(const std::wstring& dir, int count, int ms) {
     pox::CaptureReader reader;
     if (!reader.Init(dev.Get(), adapter.Get())) { puts("reader init failed"); return 1; }
     // The main eye is whichever the viewer asks for (right if no viewer has run), so both choices can be grabbed.
-    InterlockedExchange(&h->requestBothEyes, 1);
+    // With a viewer open, only read along (see capture_probe --passive): write nothing, read through a copy of the header.
+    const bool passive = static_cast<LONG64>(GetTickCount64()) - h->viewerTickMs < 1000;
+    if (passive) puts("a viewer is open: reading along");
+    auto snapshot = std::make_unique<pox::SharedHeader>();
+    ComPtr<ID3D11Query> done;
+    const D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+    dev->CreateQuery(&qd, &done);
+    if (!passive) InterlockedExchange(&h->requestBothEyes, 1);
     for (int n = 0; n < count; ++n) {
         pox::CaptureReader::Frame frame{};
+        ComPtr<ID3D11ShaderResourceView> mainCopy, otherCopy;
         int got = 0;
-        for (int i = 0; i < 400 && got < 2; ++i) {
-            InterlockedExchange64(&h->viewerTickMs, static_cast<LONG64>(GetTickCount64()));
-            Sleep(5);
-            if (reader.Next(h, &frame) && frame.otherSrv) ++got;
+        for (int i = 0; i < 2000 && got < 2; ++i) {
+            if (!passive) InterlockedExchange64(&h->viewerTickMs, static_cast<LONG64>(GetTickCount64()));
+            Sleep(1);
+            if (passive) memcpy(snapshot.get(), h, sizeof(*h));
+            const LONG64 seq = passive ? snapshot->latestSeq : h->latestSeq;
+            if (!reader.Next(passive ? snapshot.get() : h, &frame) || !frame.otherSrv) continue;
+            mainCopy = OwnCopy(dev.Get(), ctx.Get(), frame.srv);
+            otherCopy = OwnCopy(dev.Get(), ctx.Get(), frame.otherSrv);
+            if (!mainCopy || !otherCopy) return 1;
+            ctx->End(done.Get());
+            ctx->Flush();
+            while (ctx->GetData(done.Get(), nullptr, 0, 0) == S_FALSE) Sleep(0);
+            if (h->latestSeq < seq + pox::kSlots - 1) ++got;  // else it may have been written over meanwhile
         }
         if (got < 2) { puts("no frames"); return 1; }
         Saved s{};
@@ -143,7 +178,7 @@ static int Grab(const std::wstring& dir, int count, int ms) {
         s.viewFormat = static_cast<DXGI_FORMAT>(h->viewDxgiFormat);
         D3D11_TEXTURE2D_DESC od{};
         const std::wstring base = dir + L"\\f" + std::to_wstring(n);
-        if (!SaveRaw(dev.Get(), ctx.Get(), frame.srv, base + L"_main.raw", &s.desc) || !SaveRaw(dev.Get(), ctx.Get(), frame.otherSrv, base + L"_other.raw", &od)) return 1;
+        if (!SaveRaw(dev.Get(), ctx.Get(), mainCopy.Get(), base + L"_main.raw", &s.desc) || !SaveRaw(dev.Get(), ctx.Get(), otherCopy.Get(), base + L"_other.raw", &od)) return 1;
         s.bpp = Bpp(s.desc.Format);
         FILE* f = nullptr;
         _wfopen_s(&f, (base + L".info").c_str(), L"wb");
@@ -152,7 +187,7 @@ static int Grab(const std::wstring& dir, int count, int ms) {
         printf("frame %d: %ux%u format %d view %d, main tan %.3f %.3f %.3f %.3f, uv %.3f %.3f\n", n, s.desc.Width, s.desc.Height, s.desc.Format, s.viewFormat,
                s.info.tanLeft, s.info.tanRight, s.info.tanUp, s.info.tanDown, s.info.uMax, s.info.vMax);
         for (int k = 0; k < ms / 10; ++k) {
-            InterlockedExchange64(&h->viewerTickMs, static_cast<LONG64>(GetTickCount64()));
+            if (!passive) InterlockedExchange64(&h->viewerTickMs, static_cast<LONG64>(GetTickCount64()));
             Sleep(10);
         }
     }

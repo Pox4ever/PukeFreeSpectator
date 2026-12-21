@@ -333,7 +333,9 @@ class WarpRenderer {
 public:
     static constexpr int kSeamRows = 48;  // ROWS in the shaders
     static constexpr int kTintRows = 24;
-    static constexpr int kSeamFloats = 3 * kSeamRows + 3 + 16 + 1 + 3 * kTintRows;  // rows, this frame's rows, clarity, vignette, join shift, strips, blur, tint
+    static constexpr int kGlowRows = 96;
+    // Rows, this frame's rows, clarity, vignette, join shift, strips, blur, tint, glow.
+    static constexpr int kSeamFloats = 3 * kSeamRows + 3 + 16 + 1 + 3 * kTintRows + 3 * kGlowRows;
     // One eye's picture and where it looks.
     struct Eye {
         ID3D11ShaderResourceView* srv = nullptr;
@@ -381,6 +383,8 @@ StructuredBuffer<float> seamDepth : register(t2);  // [0, ROWS): inverse depth (
 #define BLUR (3 * ROWS + 3 + 16)                    // seamDepth[BLUR]: the main eye's blur at the join, as a blur level
 #define TINT (BLUR + 1)                             // seamDepth[TINT + 3 r + c]: log of main/other at the join, per colour
 #define TINT_ROWS 24
+#define GLOW (TINT + 3 * TINT_ROWS)                 // seamDepth[GLOW + 3 r + c]: what TintAt leaves at the join, in finer rows
+#define GLOW_ROWS 96
 // The join's depth at height v of the main eye, between the two nearest rows.
 float SeamDepthAt(float v) {
     const float f = saturate((v - rowSpan.x) / (rowSpan.y - rowSpan.x)) * ROWS - 0.5;
@@ -457,35 +461,28 @@ float4 Fill(Texture2D tex, float2 uv, float2 size, float lastMip, bool covered) 
 }
 )"
                                       R"(
-// A heavy blur of a picture around uv, from four taps so the blocks of the small mip level don't show.
-float4 Broad(Texture2D tex, float2 uv, float2 area, float2 size, float lod, bool covered) {
-    const float2 h = 0.5 * exp2(lod) / size;
-    float4 c = 0;
-    for (int k = 0; k < 4; ++k) {
-        const float4 s = tex.SampleLevel(linearSampler, (uv + float2(k & 1 ? h.x : -h.x, k & 2 ? h.y : -h.y)) * area, lod);
-        c += covered ? s : float4(s.rgb, 1);
-    }
-    return float4(c.rgb / max(c.a, 1e-3), c.a * 0.25);
-}
-// What brings the main eye's broad brightness and colour to the other eye's at the join, fading out over GLOW of the
-// width inward. A glow around a light is drawn from what each eye sees, so it's brighter in one eye than in the other
-// just there, which one correction per height (TintAt) can't follow. Only the blurred light is matched: the detail
-// still changes over at the join alone, so nothing shows double.
-#define GLOW 0.3
-float3 GlowMatch(float2 uv, float2 ouv, float joinEdge, float a, float3 tint) {
-    const float fade = 1 - smoothstep(0, GLOW, joinEdge);
+// What brings the main eye's light to the other eye's at the join, letting go over GLOW_WIDTH of the width inward. A glow
+// around a light is drawn from what each eye sees, so it's brighter in one eye than in the other just there, which one
+// correction per height (TintAt) can't follow. It's measured along the join only, where the two are lined up, and
+// spreads over more of the height the further in. Comparing them everywhere drew stripes beside a near trunk, which
+// stands in a different place in each eye.
+#define GLOW_WIDTH 0.3
+float3 GlowMatch(float v, float joinEdge) {
+    const float fade = 1 - smoothstep(0, GLOW_WIDTH, joinEdge);
     if (fade <= 0) return 1;
-    const float lod = min(log2(max(fill.y, 1) / 80), min(fill.w, baseline.w));
-    // Kept a blur's width inside both pictures, moved by the same amount in both, so both blurs cover the same scene.
-    const float2 r = 1.5 * exp2(lod) / fill.yz, or = 1.5 * exp2(lod) / otherUv.zw;
-    float2 inward = clamp(uv, r, 1 - r) - uv;
-    inward += clamp(ouv + inward, or, 1 - or) - (ouv + inward);
-    const float4 m = Broad(source, uv + inward, uvMax.xy, fill.yz, lod, cover.x > 0.5);
-    const float4 o = Broad(other, ouv + inward, otherUv.xy, otherUv.zw, lod, cover.y > 0.5);
-    const float3 light = m.rgb * Undo(a, uv + inward), wanted = o.rgb * Undo(a, ouv + inward) * tint;
-    // Limited, as something near at the join is in a different place in each eye; and near black a ratio means little.
-    const float3 ratio = clamp(log((wanted + 0.01) / (light + 0.01)), -0.45, 0.45);
-    return exp(ratio * fade * smoothstep(0.3, 0.8, min(m.a, o.a)));
+    const float spread = max(1, 0.5 * max(joinEdge, 0) * GLOW_ROWS), at = v * GLOW_ROWS - 0.5;
+    float3 sum = 0;
+    float total = 0;
+    for (int k = -6; k <= 6; ++k) {
+        // Between rows, so moving over a row's edge doesn't show.
+        const float f = at + k * spread / 2.5, w = exp(-0.5 * k * k / 6.25), base = floor(f);
+        const int low = clamp((int)base, 0, GLOW_ROWS - 1), high = clamp((int)base + 1, 0, GLOW_ROWS - 1);
+        const float3 x = float3(seamDepth[GLOW + 3 * low], seamDepth[GLOW + 3 * low + 1], seamDepth[GLOW + 3 * low + 2]);
+        const float3 y = float3(seamDepth[GLOW + 3 * high], seamDepth[GLOW + 3 * high + 1], seamDepth[GLOW + 3 * high + 2]);
+        sum += w * lerp(x, y, f - base);
+        total += w;
+    }
+    return exp(sum / total * fade);
 }
 // The main eye's colour with the runtime's black mask left out of the filtering. Plain bilinear filtering beside the
 // mask mixes in its black and draws a dark line along its edge. Black if every texel around is mask.
@@ -565,7 +562,7 @@ float4 ps_main(VsOut i) : SV_Target {
             // join, so only that side counts: elsewhere a dark pixel is just a shadow, and handing it over would show
             // the other eye's shifted picture in it.
             const float joinEdge = rowSpan.w > 0 ? 1 - uv.x - shift : uv.x - shift;
-            const float3 glow = undo && seam.w > 0.5 ? GlowMatch(uv, ouv, joinEdge, a, tint) : float3(1, 1, 1);
+            const float3 glow = undo && seam.w > 0.5 ? GlowMatch(uv.y, joinEdge) : float3(1, 1, 1);
             const float near = 1 - smoothstep(2 * seam.x, 4 * seam.x, coverMain ? joinEdge : edge);
             if ((near > 0 || keep < 1) && seam.w > 0.5) {
                 if (fill.y > 0 && !coverMain) c = SampleMainUnmasked(uv);  // no coverage: leave the mask out by hand
@@ -846,6 +843,7 @@ void cs_vignette(uint t : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     if (t != 0) return;
     float profile[BINS];
+    bool known[BINS];
     for (int b = 0; b < BINS; ++b) {
         float sum = 0, n = 0, out_ = 0;
         for (int r = 0; r < PROFILE_ROWS; ++r) {
@@ -860,15 +858,17 @@ void cs_vignette(uint t : SV_GroupIndex) {
         profile[b] = n >= 8 ? lerp(previous, exp(sum / n), ctl.x > 0.5 ? 1 : vig.y) : previous;
         if (out_ > PROFILE_ROWS / 2) profile[b] = 0;  // the join starts past it
         result[PROFILE + b] = profile[b];
+        known[b] = n >= 8 || out_ > PROFILE_ROWS / 2;
     }
     // Compared with the strips furthest in, which are past any edge darkening.
     const float reference = (profile[BINS - 1] + profile[BINS - 2] + profile[BINS - 3]) / 3;
+    // Darkening at the edge reaches the edge. A dark strip with bright ones outside it is something in the scene, like a
+    // near trunk that the other eye sees elsewhere.
     float shift = 0;
-    for (int b = BINS - 4; b >= 0; --b) {
-        if (profile[b] < 0.9 * reference) {
-            shift = (b + 1) * BIN;
-            break;
-        }
+    for (int b = 0; b < BINS - 3; ++b) {
+        if (!known[b]) continue;
+        if (profile[b] >= 0.9 * reference) break;
+        shift = (b + 1) * BIN;
     }
     result[VIGNETTE + 2] = min(shift, MAX_SHIFT);
 }
@@ -984,16 +984,58 @@ void cs_tint(uint row : SV_GroupIndex) {
         result[TINT + 3 * row + c] = ctl.x > 0.5 ? target[c] : lerp(previous, target[c], 0.03);
     }
 }
+// What that leaves right at the join, in finer rows and followed at once: log(other / main) per colour, 0 for a row
+// where one of them shows only its mask.
+#define GLOW (TINT + 3 * TINT_ROWS)
+#define GLOW_ROWS 96
+[numthreads(1, 1, 1)]
+void cs_glow(uint3 id : SV_DispatchThreadID) {
+    const bool joinOnRight = mainUv.z > 0.5;
+    const float a = result[VIGNETTE], shift = result[VIGNETTE + 2];
+    float3 sumMain = 0, sumOther = 0;
+    float used = 0;
+    for (int j = 0; j < 3; ++j) {
+        const float v = (id.x + (j + 0.5) / 3) / GLOW_ROWS;
+        const float t = v * TINT_ROWS - 0.5;
+        const int low = clamp((int)floor(t), 0, TINT_ROWS - 1), high = min(low + 1, TINT_ROWS - 1);
+        const float3 tint = exp(lerp(float3(result[TINT + 3 * low], result[TINT + 3 * low + 1], result[TINT + 3 * low + 2]),
+                                     float3(result[TINT + 3 * high], result[TINT + 3 * high + 1], result[TINT + 3 * high + 2]), saturate(t - low)));
+        for (int k = 0; k < 8; ++k) {
+            const float e = shift + 0.005 + 0.025 * (k + 0.5) / 8;
+            const float2 uv = float2(joinOnRight ? 1 - e : e, v);
+            const float3 ray = float3(lerp(mainTan.x, mainTan.y, uv.x), lerp(mainTan.z, mainTan.w, uv.y), -1);
+            const float q = ctl.w > 0.5 ? result[clamp((int)(uv.y * ROWS), 0, ROWS - 1)] : 0;
+            const float3 d = float3(dot(r0.xyz, ray), dot(r1.xyz, ray), dot(r2.xyz, ray)) + q * base.xyz;
+            if (d.z > -1e-4) continue;
+            const float2 tn = d.xy / -d.z;
+            const float2 ouv = float2((tn.x - otherTan.x) / (otherTan.y - otherTan.x), (otherTan.z - tn.y) / (otherTan.z - otherTan.w));
+            if (any(ouv < 0.02) || any(ouv > 0.98)) continue;
+            const float4 m = mainTex.SampleLevel(linearSampler, uv * mainUv.xy, 3), o = otherTex.SampleLevel(linearSampler, ouv * otherUv.xy, 3);
+            if (opts.y > 0.5 ? m.a < 0.98 : Luma(m.rgb) < 0.004) continue;
+            if (opts.z > 0.5 ? o.a < 0.98 : Luma(o.rgb) < 0.004) continue;
+            sumMain += m.rgb * UndoAt(a, uv);
+            sumOther += o.rgb * UndoAt(a, ouv) * tint;
+            used += 1;
+        }
+    }
+    const float n = max(used, 1);
+    const float3 target = clamp(log((sumOther / n + 0.01) / (sumMain / n + 0.01)), -0.45, 0.45) * saturate(used / 12);
+    for (int c = 0; c < 3; ++c) {
+        const float previous = result[GLOW + 3 * id.x + c];
+        result[GLOW + 3 * id.x + c] = ctl.x > 0.5 ? target[c] : lerp(previous, target[c], 0.3);
+    }
+}
 )";
         using Microsoft::WRL::ComPtr;
-        ComPtr<ID3DBlob> vs, ps, csRows, csSmooth, csVignette, csBlur, csTint, errors;
+        ComPtr<ID3DBlob> vs, ps, csRows, csSmooth, csVignette, csBlur, csTint, csGlow, errors;
         if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "warp", nullptr, nullptr, "vs_main", "vs_5_0", 0, 0, &vs, &errors)) ||
             FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "warp", nullptr, nullptr, "ps_main", "ps_5_0", 0, 0, &ps, &errors)) ||
             FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_rows", "cs_5_0", 0, 0, &csRows, &errors)) ||
             FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_smooth", "cs_5_0", 0, 0, &csSmooth, &errors)) ||
             FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_vignette", "cs_5_0", 0, 0, &csVignette, &errors)) ||
             FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_blur", "cs_5_0", 0, 0, &csBlur, &errors)) ||
-            FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_tint", "cs_5_0", 0, 0, &csTint, &errors)))
+            FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_tint", "cs_5_0", 0, 0, &csTint, &errors)) ||
+            FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_glow", "cs_5_0", 0, 0, &csGlow, &errors)))
             return false;
         if (FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vs_)) ||
             FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &ps_)) ||
@@ -1001,7 +1043,8 @@ void cs_tint(uint row : SV_GroupIndex) {
             FAILED(device->CreateComputeShader(csSmooth->GetBufferPointer(), csSmooth->GetBufferSize(), nullptr, &csSmooth_)) ||
             FAILED(device->CreateComputeShader(csVignette->GetBufferPointer(), csVignette->GetBufferSize(), nullptr, &csVignette_)) ||
             FAILED(device->CreateComputeShader(csBlur->GetBufferPointer(), csBlur->GetBufferSize(), nullptr, &csBlur_)) ||
-            FAILED(device->CreateComputeShader(csTint->GetBufferPointer(), csTint->GetBufferSize(), nullptr, &csTint_)))
+            FAILED(device->CreateComputeShader(csTint->GetBufferPointer(), csTint->GetBufferSize(), nullptr, &csTint_)) ||
+            FAILED(device->CreateComputeShader(csGlow->GetBufferPointer(), csGlow->GetBufferSize(), nullptr, &csGlow_)))
             return false;
         D3D11_BUFFER_DESC cb{};
         cb.ByteWidth = sizeof(Constants);
@@ -1240,6 +1283,8 @@ private:
         if (second.undoVignette) {
             ctx->CSSetShader(csTint_.Get(), nullptr, 0);
             ctx->Dispatch(1, 1, 1);
+            ctx->CSSetShader(csGlow_.Get(), nullptr, 0);
+            ctx->Dispatch(kGlowRows, 1, 1);
         }
         if (second.matchBlur) {
             ctx->CSSetShader(csBlur_.Get(), nullptr, 0);
@@ -1285,6 +1330,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csVignette_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csBlur_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csTint_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csGlow_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> seamConstants_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> seamDepth_;

@@ -175,12 +175,13 @@ Cracks in the blur fill, a colour step at the join, doubling with the undoing of
   multiplied by it there, letting go over a third of the main eye's width.
 - The vignette is always measured and always left out when the eyes are compared, also when it isn't undone in the
   picture. Then the brightness step at the join still shows, but nothing is doubled.
-- `GlowMatch`: a glow is drawn from what each eye sees, so beside a light it can be much brighter in one eye, which one
-  correction per height can't follow (nor quickly enough while the head turns). The main eye's blurred light (1/80 of
-  the width) is brought to the other eye's at the join and let go over 0.3 of the width inward. Detail isn't touched, so
-  nothing doubles. On a small glow of 50 or 130 against 80 the join was up to 2.4x as sharp as the glow itself; now it
-  adds nothing (`TestGlowAtJoin`). A blur of 1/40 was too coarse. Limited to 1.57x, for near things that sit in a
-  different place in each eye; no halos seen in the saved Midnight Walk and Into the Radius 2 pictures.
+- `cs_glow`, `GlowMatch`: a glow is drawn from what each eye sees, so beside a light it can be much brighter in one eye,
+  which 24 heights can't follow (nor quickly enough while the head turns). What `cs_tint` leaves is measured in 96 rows
+  right at the join and the main eye is brought to the other's there, letting go over 0.3 of the width inward and
+  spreading over more rows the further in. Detail isn't touched, so nothing doubles. On a small glow of 50 or 130 against
+  80 the join was up to 2.4x as sharp as the glow itself; now at most 1.4x (`TestGlowAtJoin`). Limited to 1.57x.
+  **Don't compare the eyes away from the join:** the first version matched the blurred light at every pixel, and a near
+  trunk, which stands elsewhere in each eye, got light and dark stripes beside it (`TestNearPostByJoin`).
 
 Drawing costs about 0.7 ms per frame on an RTX 5090 (0.5 before), starting up 0.6 s (0.3 before).
 

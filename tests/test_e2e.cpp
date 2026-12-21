@@ -1395,6 +1395,79 @@ static void TestGlowAtJoin(IDXGIAdapter* adapter) {
     }
 }
 
+// A near post stands in a different place in each eye. Beside the join, that mustn't be taken for a difference in light:
+// it once drew light and dark stripes next to tree trunks (Into the Radius 2). The even sky around it must stay even.
+static void TestNearPostByJoin(IDXGIAdapter* adapter) {
+    puts("-- both eyes, a near post beside the join: no stripes next to it");
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    CHECK(SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx)));
+    const int size = 2048;
+    const pox::TanFov fov[2] = {{-1.376f, 0.839f, 0.966f, -1.428f}, {-0.839f, 1.376f, 0.966f, -1.428f}};
+    const float pos[2][3] = {{-0.032f, 0, 0}, {0.032f, 0, 0}};
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = 640;
+    d.Height = 360;
+    d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> out;
+    ComPtr<ID3D11RenderTargetView> outRtv;
+    CHECK(SUCCEEDED(device->CreateTexture2D(&d, nullptr, &out)));
+    CHECK(SUCCEEDED(device->CreateRenderTargetView(out.Get(), nullptr, &outRtv)));
+    for (int mainEye : {0, 1}) {
+        const int otherEye = mainEye ^ 1;
+        const float inward = mainEye == 0 ? -1.0f : 1.0f;
+        const float postAt = 0.839f * -inward + inward * 0.3f, metres = 0.6f;  // as the main eye sees it
+        ComPtr<ID3D11Texture2D> eyeTex[2];
+        ComPtr<ID3D11ShaderResourceView> eyeSrv[2];
+        for (int eye = 0; eye < 2; ++eye) {
+            const float centre = postAt + (pos[mainEye][0] - pos[eye][0]) / metres;
+            std::vector<uint32_t> px(static_cast<size_t>(size) * size);
+            for (int y = 0; y < size; ++y) {
+                for (int x = 0; x < size; ++x) {
+                    const float tx = fov[eye].left + (x + 0.5f) / size * (fov[eye].right - fov[eye].left);
+                    const uint32_t v = std::fabs(tx - centre) < 0.04f && y > size / 3 && y < 2 * size / 3 ? 10 : 150;
+                    px[static_cast<size_t>(y) * size + x] = 0xff000000u | v << 16 | v << 8 | v;
+                }
+            }
+            D3D11_TEXTURE2D_DESC e = d;
+            e.Width = e.Height = size;
+            e.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            const D3D11_SUBRESOURCE_DATA data{px.data(), size * 4, 0};
+            CHECK(SUCCEEDED(device->CreateTexture2D(&e, &data, &eyeTex[eye])));
+            CHECK(SUCCEEDED(device->CreateShaderResourceView(eyeTex[eye].Get(), nullptr, &eyeSrv[eye])));
+        }
+        pox::WarpRenderer::Eye main;
+        main.srv = eyeSrv[mainEye].Get();
+        main.fov = fov[mainEye];
+        pox::WarpRenderer::SecondEye second;
+        second.srv = eyeSrv[otherEye].Get();
+        second.fov = fov[otherEye];
+        second.alignSeam = false;  // as when the join lines up on something farther away: the post itself isn't lined up
+        const pox::TanFov covered = pox::PlaceEyes(pox::Quat{}, pos[mainEye], pox::Quat{}, pos[otherEye], pox::Quat{}, &main, &second);
+        const pox::TanFov outFov = pox::ComputeOutputFov(covered, 0.0f, true, 640.0f / 360.0f);
+        pox::WarpRenderer warp;
+        CHECK(warp.Init(device.Get()));
+        for (int k = 0; k < 300; ++k) warp.Render(ctx.Get(), outRtv.Get(), 640, 360, main, outFov, true, &second);
+        ID3D11RenderTargetView* none = nullptr;
+        ctx->OMSetRenderTargets(1, &none, nullptr);
+        const auto image = ReadBack(device.Get(), ctx.Get(), out.Get());
+        int worst = 0, atX = 0, atY = 0;
+        for (int y = 2; y < 358; ++y) {
+            for (int x = 2; x < 638; ++x) {
+                const float tx = outFov.left + (x + 0.5f) / 640 * (outFov.right - outFov.left);
+                if (std::fabs(tx - postAt) < 0.055f) continue;  // the post and its soft edge
+                const int off = std::abs(image[static_cast<size_t>(y) * 640 + x].g - 150);
+                if (off > worst) { worst = off; atX = x; atY = y; }
+            }
+        }
+        printf("   main eye %s: the sky is at most %d of 255 off, at %d, %d\n", mainEye == 0 ? "left" : "right", worst, atX, atY);
+        CHECK(worst <= 3);
+    }
+}
+
 // Deep shadow can be exactly black, like the runtime's lens mask. It must stay black: taking it for the mask let the
 // other eye's shifted picture show through the middle of the main eye's (doubled stairs in Into the Radius 2). The
 // mask itself, at the picture's edge, must still be filled.
@@ -1913,6 +1986,7 @@ int wmain(int argc, wchar_t** argv) {
     TestMaskFill(adapter.Get());
     TestNoLinesInFill(adapter.Get());
     TestGlowAtJoin(adapter.Get());
+    TestNearPostByJoin(adapter.Get());
     TestBlackShadows(adapter.Get());
     TestSettingsCarryOver();
     TestGameProfiles();
