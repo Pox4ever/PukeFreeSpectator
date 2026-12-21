@@ -47,8 +47,9 @@ something crossing the join between the eyes can look doubled, sharp on one side
 Settings per game: a new game uses your general settings. While it runs, the panel shows its name with two buttons,
 "General settings" and "This game's own"; press X to swap between them and compare. The game's own start as a copy of
 the general ones. Changes are saved at once, to whichever of the two is chosen, and that choice is used the next time
-you play. Some games come with their own settings ready-made. Your main eye and the
-output size are the same for every game. "Copy" puts a game's settings on the clipboard as text, to send to someone else;
+you play. Some games come with their own settings ready-made. The line below the buttons says whether you're using those
+and how many you changed; "Reset" puts them back. What's in the card "For all games", like your main eye and the output
+size, is the same for every game. "Copy" puts a game's settings on the clipboard as text, to send to someone else;
 to use settings you got, copy their text and press "Paste".
 
 OBS: add a "Window Capture" (or "Game Capture") of the PukeFreeSpectator window.

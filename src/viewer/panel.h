@@ -33,7 +33,7 @@ namespace pox {
 enum class PanelCmd {
     None, Preset, EditCopy, DeletePreset, Eye, BothEyes, AlignSeam, UndoVignette, Upright, Symmetric, Gamma, FillEdges,
     Compositor, ShowOverlays, MirrorFallback, OutputSize, Fullscreen, Slider, BackToDefaults, SavePreset, Closed,
-    GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom, MatchBlur,
+    GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom, MatchBlur, ResetGame,
 };
 
 struct PanelState {
@@ -53,6 +53,8 @@ struct PanelState {
     std::wstring status;
     std::wstring game;          // the running game's name, if it's known
     bool gameSettings = false;  // showing its own settings rather than the general ones
+    std::wstring gameOrigin;    // where the game's own settings come from
+    bool canResetGame = false;  // the player has changed them, so they can be put back
     std::vector<Choice> presets;
     int preset = 0;
     std::wstring presetHint;
@@ -264,10 +266,12 @@ private:
             open(state_.game.c_str(), L"X");
             choices({{L"General settings", L""}, {L"This game's own", L""}}, state_.gameSettings, PanelCmd::GameSettings, 2);
             y += 8;
-            items_.push_back({Kind::Text, {in, y, inRight - (state_.gameSettings ? 112 : 58), y + 26}, PanelCmd::None, 0,
-                              state_.gameSettings ? L"Changes stay with this game" : L"Changes count for other games too"});
-            if (state_.gameSettings) button(L"Copy", PanelCmd::CopyGame, inRight - 108, inRight - 58, 26);
-            button(L"Paste", PanelCmd::PasteGame, inRight - 52, inRight, 26);
+            float x = inRight;
+            button(L"Paste", PanelCmd::PasteGame, x - 48, x, 26), x -= 54;
+            if (state_.gameSettings) button(L"Copy", PanelCmd::CopyGame, x - 48, x, 26), x -= 54;
+            if (state_.gameSettings && state_.canResetGame) button(L"Reset", PanelCmd::ResetGame, x - 48, x, 26), x -= 54;
+            items_.push_back({Kind::Text, {in, y, x - 2, y + 26}, PanelCmd::None, 0,
+                              state_.gameSettings ? state_.gameOrigin : L"Changes count for other games too"});
             y += 26;
             close(10);
         }
@@ -309,9 +313,8 @@ private:
         toggle(L"Keep the horizon level", L"U", PanelCmd::Upright, state_.upright);
         close(4);
 
-        open(L"Eyes", L"E");
-        choices({{L"Left eye is main", L""}, {L"Right eye is main", L""}}, state_.eye, PanelCmd::Eye, 2);
-        y += 4;
+        open(L"Eyes");
+        y -= 4;
         toggle(L"Other eye fills the side", L"D", PanelCmd::BothEyes, state_.bothEyes);
         toggle(L"Line up the eyes at the join", L"", PanelCmd::AlignSeam, state_.alignSeam, state_.bothEyes);
         toggle(L"Undo the game's edge darkening", L"", PanelCmd::UndoVignette, state_.undoVignette, state_.bothEyes);
@@ -323,14 +326,18 @@ private:
         toggle(L"Symmetric view", L"S", PanelCmd::Symmetric, state_.symmetric);
         toggle(L"Blur-fill the black edges", L"B", PanelCmd::FillEdges, state_.fillEdges);
         toggle(L"Gamma fix (too dark or washed out)", L"G", PanelCmd::Gamma, state_.gamma);
-        y += 4;
+        close(4);
+
+        // Everything above can differ per game. These are about the player and the PC, so they never do.
+        open(L"For all games");
+        items_.push_back({Kind::Text, {in, y, inRight, y + 18}, PanelCmd::None, 0, L"Main eye", L"E"});
+        y += 22;
+        choices({{L"Left", L""}, {L"Right", L""}}, state_.eye, PanelCmd::Eye, 2);
+        y += 8;
         items_.push_back({Kind::Text, {in, y, inRight, y + 18}, PanelCmd::None, 0, L"Output size (a fixed one gives OBS a steady picture)"});
         y += 22;
         choices(state_.outputSizes, state_.outputSize, PanelCmd::OutputSize, static_cast<int>(std::max<size_t>(1, state_.outputSizes.size())));
-        close(12);
-
-        open(L"Capture");
-        y -= 4;
+        y += 4;
         toggle(L"Capture any game through SteamVR", L"C", PanelCmd::Compositor, state_.compositor);
         toggle(L"Show overlays (SteamVR's mirror)", L"V", PanelCmd::ShowOverlays, state_.showOverlays);
         toggle(L"Use the mirror if nothing else works", L"M", PanelCmd::MirrorFallback, state_.mirrorFallback);
@@ -500,7 +507,10 @@ private:
                     Text(i.label, heading_.Get(), i.r, kMuted);
                     if (!i.key.empty()) KeyCap(i.key, {i.r.right - 18, i.r.top, i.r.right, i.r.bottom});
                     break;
-                case Kind::Text: Text(i.label, small_.Get(), i.r, kMuted); break;
+                case Kind::Text:
+                    Text(i.label, small_.Get(), i.r, kMuted);
+                    if (!i.key.empty()) KeyCap(i.key, {i.r.right - 18, i.r.top, i.r.right, i.r.bottom});
+                    break;
                 case Kind::Status: {
                     const UINT32 colour = state_.light == PanelState::Light::Live ? kAccent : state_.light == PanelState::Light::Message ? kText : kAmber;
                     Circle(i.r.left + 6, mid, 8, [&] { auto c = Mix(kCard, colour, 0.28f); return c; }());

@@ -6,7 +6,7 @@
 //   name=Into the Radius 2
 //   exe=IntoTheRadius2-Win64-Shipping.exe      (several, separated by commas, if need be)
 //   [settings]
-//   symmetric=0
+//   symmetric=1
 //
 // It only lists what it changes; everything else stays as in the general settings. Ready-made ones come with the program
 // (profiles\ in the project). The player's own are in profiles\ in the settings folder and win over those, line by line.
@@ -83,6 +83,16 @@ inline IniLines ChangedLines(const GameLook& before, const GameLook& now) {
     for (size_t i = 0; i < b.size(); ++i)
         if (a[i].second != b[i].second || (choseCustom && i <= std::size(kLookNumbers))) out.push_back(b[i]);
     return out;
+}
+
+// How many settings a player would say are different: Custom's sliders only count while both use Custom.
+inline int CountChanges(const GameLook& before, const GameLook& now) {
+    const IniLines a = LookLines(before), b = LookLines(now);
+    const bool sliders = a[0].second == L"Custom" && b[0].second == L"Custom";
+    int count = 0;
+    for (size_t i = 0; i < b.size(); ++i)
+        if (a[i].second != b[i].second && (sliders || i == 0 || i > std::size(kLookNumbers))) ++count;
+    return count;
 }
 
 // Unknown keys and unreadable numbers are skipped: profiles get edited by hand and shared between versions.
@@ -255,13 +265,17 @@ public:
     GameProfile(const std::wstring& readyMadeDir, const std::wstring& ownDir, const std::wstring& exe) : exe_(exe), ownDir_(ownDir) {
         const std::wstring readyMade = FindProfileFile(readyMadeDir, exe);
         ownPath_ = FindProfileFile(ownDir, exe);
-        exists_ = !readyMade.empty() || !ownPath_.empty();
+        readyMade_ = !readyMade.empty();
+        exists_ = readyMade_ || !ownPath_.empty();
         for (const std::wstring& path : {readyMade, ownPath_}) {
             if (path.empty()) continue;
             for (const auto& [key, value] : ReadProfile(path)) {
                 if (key == L"game.name" && !value.empty()) name_ = value;
                 if (key == L"game.use") inUse_ = value != L"0";
-                if (key.starts_with(L"settings.")) lines_.push_back({key.substr(9), value});
+                if (!key.starts_with(L"settings.")) continue;
+                lines_.push_back({key.substr(9), value});
+                if (path == ownPath_) ownSettings_ = true;
+                else readyMadeLines_.push_back(lines_.back());
             }
         }
         if (name_.empty()) name_ = NameFromExe(exe);
@@ -272,6 +286,13 @@ public:
     bool Exists() const { return exists_; }
     bool InUse() const { return exists_ && inUse_; }
     void Apply(GameLook* look) const { ApplyLines(lines_, look); }
+    // The program came with settings for this game, and the same without what the player changed in them.
+    bool ReadyMade() const { return readyMade_; }
+    void ApplyReadyMade(GameLook* look) const { ApplyLines(readyMadeLines_, look); }
+    // The player has settings of their own for it, so there is something to put back.
+    bool HasOwnSettings() const { return ownSettings_; }
+    // Forgets those. What's left is the ready-made profile, if any; load it anew.
+    bool DeleteOwn() const { return ownPath_.empty() || DeleteFileW(ownPath_.c_str()); }
 
     void SetInUse(bool on) {
         Write(L"game", L"use", on ? L"1" : L"0");
@@ -282,6 +303,7 @@ public:
         for (const auto& [key, value] : lines) {
             Write(L"settings", key.c_str(), value);
             lines_.push_back({key, value});  // later lines win
+            ownSettings_ = true;
         }
     }
 
@@ -328,8 +350,8 @@ private:
     }
 
     std::wstring exe_, name_, ownDir_, ownPath_;
-    bool exists_ = false, inUse_ = true;
-    IniLines lines_;
+    bool exists_ = false, inUse_ = true, readyMade_ = false, ownSettings_ = false;
+    IniLines lines_, readyMadeLines_;
 };
 
 }  // namespace pox

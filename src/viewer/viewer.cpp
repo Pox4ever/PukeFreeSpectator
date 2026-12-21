@@ -413,6 +413,31 @@ private:
         }
     }
 
+    // Where the game's settings come from, in a few words.
+    std::wstring GameOrigin() const {
+        if (!game_.ReadyMade()) return L"Yours, for this game only";
+        pox::GameLook readyMade = general_;
+        game_.ApplyReadyMade(&readyMade);
+        const int changed = pox::CountChanges(readyMade, settings);
+        if (changed == 0) return L"Ready-made";
+        return L"Ready-made, " + std::to_wstring(changed) + (changed == 1 ? L" change" : L" changes");
+    }
+
+    // Puts the game back to its ready-made settings, or to the general ones if it has none.
+    void ResetGameSettings() {
+        if (!usingGameSettings_ || !game_.HasOwnSettings()) return;
+        const bool readyMade = game_.ReadyMade();
+        if (!Confirm(readyMade ? L"Put \"" + game_.Name() + L"\" back to its ready-made settings? Your changes for it will be deleted."
+                               : L"Delete the settings of \"" + game_.Name() + L"\"? It goes back to the general ones."))
+            return;
+        UseGeneralSettings();
+        const bool deleted = game_.DeleteOwn();
+        game_ = pox::GameProfile(ReadyMadeProfilesDir(), OwnProfilesDir(), game_.Exe());
+        if (game_.InUse()) UseGameSettings();
+        UpdateTitle();
+        SetStatus(!deleted ? L"Couldn't delete them" : readyMade ? L"Back to ready-made" : L"Back to general");
+    }
+
     // This game's settings as text on the clipboard, to give to someone.
     void CopyGameSettings() {
         if (!usingGameSettings_) return;
@@ -494,6 +519,10 @@ private:
 
         s.game = game_.Name();
         s.gameSettings = usingGameSettings_;
+        if (usingGameSettings_) {
+            s.gameOrigin = GameOrigin();
+            s.canResetGame = game_.HasOwnSettings();
+        }
         s.custom = settings.presetName == kCustomName;
         s.preset = static_cast<int>(presets_.size());  // Custom is listed last
         for (size_t i = 0; i < presets_.size(); ++i) {
@@ -649,6 +678,7 @@ private:
             case Cmd::GameSettings: SetGameSettings(on); break;
             case Cmd::CopyGame: CopyGameSettings(); return;
             case Cmd::PasteGame: PasteGameSettings(); return;
+            case Cmd::ResetGame: ResetGameSettings(); return;
             case Cmd::Fullscreen: ToggleFullscreen(); break;
             case Cmd::Closed: settings.panelVisible = false; return;
             default: return;

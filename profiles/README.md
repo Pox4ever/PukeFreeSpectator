@@ -5,8 +5,8 @@ everything else stays as the player has it.
 
 ```ini
 [game]
-name=Into the Radius 2
-exe=IntoTheRadius2-Win64-Shipping.exe
+name=Some Game
+exe=SomeGame-Win64-Shipping.exe
 [settings]
 symmetric=0
 ```

@@ -1,4 +1,4 @@
-﻿<#
+<#
 Clicks and keys through the controls panel of a real viewer, checks what it saved, and photographs each state into -Dir
 to look over. Uses its own settings folder and shared memory, so your settings and a running game aren't touched; viewer
 windows do flash up for about a minute. Run build.cmd first.
@@ -30,7 +30,7 @@ public static class U {
 "@
 [U]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 $env:POX_VIEWER_TEST_DIR = $Settings; $env:POX_CAPTURE_TEST_SUFFIX = '.paneltest';
-$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur') { $cmd[$n] = $i; $i++ }
+$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur','ResetGame') { $cmd[$n] = $i; $i++ }
 $script:fail = 0
 $checkProfiles = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'test_profiles.ps1'
 function Win($class) { $h = [IntPtr]::Zero; while (($h = [U]::FindWindowExW([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) { $q = 0; [U]::GetWindowThreadProcessId($h, [ref]$q) | Out-Null; if ($q -eq $script:p.Id) { return $h } } }
@@ -135,7 +135,12 @@ $t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "pasted settings used
 [IO.File]::WriteAllText("$Settings\clipboard.txt", "[game]`nname=Other`nexe=Other.exe`n[settings]`nsymmetric=0"); Click 'PasteGame' | Out-Null
 $t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "another game's are kept for later: $t" ($t -like '*| Narrow |*' -and (Test-Path "$Settings\profiles\Other.ini"))
 [IO.File]::WriteAllText("$Settings\clipboard.txt", 'not settings'); Click 'PasteGame' | Out-Null; Shot 'game_badpaste'
-Click 'Preset' 1 | Out-Null
+Click 'Preset' 2 | Out-Null; Start-Sleep -Milliseconds 800
+"-- reset: back to the ready-made settings"
+Check 'can be reset once changed' ((Where-Is 'ResetGame' 0) -ne -1); Shot 'game_changed'
+$rest = [IO.File]::ReadAllText("$Settings\viewer.ini"); Click 'ResetGame' | Out-Null
+$t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "ready-made again: $t" ($t -like '*| Mild |*' -and -not (Own 'presetName') -and -not (Own 'gammaFix'))
+Check 'nothing left to reset' ((Where-Is 'ResetGame' 0) -eq -1); Check 'the general settings are as they were' ([IO.File]::ReadAllText("$Settings\viewer.ini") -eq $rest); Shot 'game_reset'
 Stop-Game
 $t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "general settings back after the game: $t" ($t -like '*| Strong |*')
 Check 'card gone with the game' ((Where-Is 'GameSettings' 0) -eq -1)
@@ -154,6 +159,9 @@ Start-It; Start-Sleep -Seconds 2
 Check 'off for a game without a profile' (-not (Test-Path "$Settings\profiles\fake_game.ini"))
 Click 'GameSettings' 1 | Out-Null
 Check 'choosing its own starts one from the current settings' ((Own 'use') -eq '1' -and (Own 'presetName') -eq 'Strong' -and (Own 'exe') -eq 'fake_game.exe')
+Shot 'game_yours'; Click 'Preset' 1 | Out-Null; Start-Sleep -Milliseconds 800; Click 'ResetGame' | Out-Null
+$t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "reset without a ready-made one goes back to general: $t" ($t -like '*| Strong |*' -and -not (Test-Path "$Settings\profiles\fake_game.ini"))
+Click 'GameSettings' 1 | Out-Null
 "-- pasting never touches the general settings"
 function General { (Get-Content "$Settings\viewer.ini" | Where-Object { $_ -notlike 'panelVisible*' }) -join '|' }
 Click 'GameSettings' 0 | Out-Null; Start-Sleep -Milliseconds 800; $general = General
@@ -162,6 +170,9 @@ $paste = "[game]`nname=Fake Game`nexe=fake_game.exe`n[settings]`npresetName=Cust
 $t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "another game's, with General chosen: $t" ((General) -eq $general -and $t -like '*| Strong |*' -and (Own 'use') -eq '0')
 [IO.File]::WriteAllText("$Settings\clipboard.txt", $paste); Click 'PasteGame' | Out-Null; Start-Sleep -Milliseconds 800
 $t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "this game's, with General chosen, shows the game's own: $t" ((General) -eq $general -and $t -like '*| Custom |*' -and (Own 'customDeadZone') -eq '2500')
+Click 'CopyGame' | Out-Null; $copied = @(Get-Content "$Settings\clipboard.txt")
+$want = 'presetName=Custom', 'customOutside=\d+', 'customInside=\d+', 'customDeadZone=2500', 'customCrop=300', 'keepUpright=\d', 'symmetric=0', 'gammaFix=1', 'fillEdges=0', 'bothEyes=0', 'alignSeam=\d', 'undoVignette=\d', 'matchBlur=\d'
+Check "with Custom, the sliders are copied too: $copied" (-not ($want | Where-Object { -not ($copied -match "^$_`$") }))
 Key 0x58; Start-Sleep -Milliseconds 800; Shot 'game_general_after_paste'
 $t = (Get-Process -Id $script:p.Id).MainWindowTitle; Check "General is as it was: $t" ((General) -eq $general -and $t -like '*| Strong |*')
 Stop-It; Check 'also after closing' ((General) -eq $general); Stop-Game
