@@ -211,6 +211,7 @@ public:
         WNDCLASSW wc{};
         wc.lpfnWndProc = &Viewer::WndProc;
         wc.hInstance = instance;
+        wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));  // viewer.rc
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
         wc.lpszClassName = L"PoxVrViewer";

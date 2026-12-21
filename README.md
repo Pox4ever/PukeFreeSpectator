@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/images/PS_Banner.jpeg" alt="PukeFreeSpectator: VR view stabilizer for streaming"></p>
+
 # PukeFreeSpectator
 
 A stabilized spectator view of a VR game in a desktop window: smooth like a camera instead of shaking with the player's

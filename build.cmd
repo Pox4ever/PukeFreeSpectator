@@ -17,7 +17,8 @@ cl %CFLAGS% /LD "%ROOT%src\layer\pox_layer.cpp" /Fe"%OUT%\pox_layer.dll" /link d
 copy /y "%ROOT%src\layer\XR_APILAYER_POX_stabilizer.json" "%OUT%\" >nul
 
 rem A running viewer locks its exe, but Windows allows renaming it, so the new build can go in beside it.
-cl %CFLAGS% "%ROOT%src\viewer\viewer.cpp" /Fe"%OUT%\pox_viewer_new.exe" /link /SUBSYSTEM:WINDOWS d3d11.lib d3d12.lib dxgi.lib d3dcompiler.lib user32.lib gdi32.lib shell32.lib ole32.lib comctl32.lib || exit /b 1
+rc /nologo /fo "%OUT%\obj\viewer.res" "%ROOT%src\viewer\viewer.rc" || exit /b 1
+cl %CFLAGS% "%ROOT%src\viewer\viewer.cpp" "%OUT%\obj\viewer.res" /Fe"%OUT%\pox_viewer_new.exe" /link /SUBSYSTEM:WINDOWS d3d11.lib d3d12.lib dxgi.lib d3dcompiler.lib user32.lib gdi32.lib shell32.lib ole32.lib comctl32.lib || exit /b 1
 del /q "%OUT%\pox_viewer_old*.exe" >nul 2>nul
 if exist "%OUT%\pox_viewer.exe" ren "%OUT%\pox_viewer.exe" "pox_viewer_old%RANDOM%.exe"
 copy /y "%OUT%\pox_viewer_new.exe" "%OUT%\pox_viewer.exe" >nul || exit /b 1

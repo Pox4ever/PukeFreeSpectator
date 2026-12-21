@@ -101,6 +101,7 @@ public:
         WNDCLASSW wc{};
         wc.lpfnWndProc = &ControlPanel::Proc;
         wc.hInstance = instance;
+        wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));  // viewer.rc
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = L"PoxVrControls";
         RegisterClassW(&wc);

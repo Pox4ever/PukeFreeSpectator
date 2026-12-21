@@ -1,0 +1,3 @@
+// The viewer's icon: Explorer, the taskbar, and both windows' title bars. Built by tools/make_icon.py from
+// docs/images/PS_Logo.jpeg.
+1 ICON "pukefreespectator.ico"
