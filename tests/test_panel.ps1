@@ -18,11 +18,14 @@ public static class U {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, string t);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref P p);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageW")] public static extern IntPtr SendText(IntPtr h, uint m, IntPtr w, string l);
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   public struct R { public int l, t, r, b; }
+  public struct P { public int x, y; }
 }
 "@
 [U]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
@@ -80,6 +83,14 @@ $save = (Where-Is 'SavePreset' 0) -shr 16; $mid = ($e.t + $e.b) / 2 - $o.t; "  n
 Check 'name box beside its button after a shortcut' ([Math]::Abs($mid - $save) -lt 60)
 Stop-It
 Check "5 chose Custom: $(Ini presetName)" ((Ini 'presetName') -eq 'Custom'); "  dead zone after two right arrows: $(Ini customDeadZone)"
+"-- output size: the window's picture area becomes that many screen pixels, and stays so when clicked again"
+function ClientSize { $c = New-Object U+R; [U]::GetClientRect($script:main, [ref]$c) | Out-Null; $o = New-Object U+P; $e = New-Object U+P; $e.x = $c.r; $e.y = $c.b; [U]::ClientToScreen($script:main, [ref]$o) | Out-Null; [U]::ClientToScreen($script:main, [ref]$e) | Out-Null; "$($e.x - $o.x)x$($e.y - $o.y)" }
+Start-It
+foreach ($s in @(@(2, '1920x1080'), @(2, '1920x1080'), @(2, '1920x1080'), @(1, '1280x720'), @(3, '2560x1440'), @(1, '1280x720'))) {
+  Click 'OutputSize' $s[0] | Out-Null; Start-Sleep -Milliseconds 300; $got = ClientSize
+  Check "output size $($s[0]): window $got, want $($s[1]) (or smaller of that shape on a small screen)" ($got -eq $s[1])
+}
+Stop-It
 "-- focus ring, small screen with scrolling, live source"
 Start-It; Click 'Preset' 5 | Out-Null; Key 0x09; Key 0x09; Shot 'focus'; Stop-It
 $env:POX_VIEWER_TEST_SCREEN_HEIGHT = '900'

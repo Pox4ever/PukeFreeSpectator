@@ -663,15 +663,40 @@ private:
     void SetOutputSize(int index) {
         settings.outputSize = std::clamp(index, 0, kOutputSizeCount - 1);
         needResize_ = true;
-        // The window shows a fixed picture stretched to fit, so give it the same shape.
+        // The window takes that size on the screen, pixel for pixel, or the largest of the same shape that fits.
         const OutputSize& out = kOutputSizes[settings.outputSize];
-        if (out.width && !fullscreen_) {
-            RECT client{};
-            GetClientRect(hwnd_, &client);
-            client.bottom = client.top + MulDiv(client.right - client.left, out.height, out.width);
-            AdjustWindowRect(&client, WS_OVERLAPPEDWINDOW, FALSE);
-            SetWindowPos(hwnd_, nullptr, 0, 0, client.right - client.left, client.bottom - client.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (out.width && !fullscreen_) SizeWindowToOutput(out);
+    }
+
+    // This process isn't DPI aware, so Windows scales its window: at 125%, 1536x864 here is 1920x1080 on the screen. The
+    // monitor's size with and without that scaling gives the factor. The frame is measured from the window itself:
+    // AdjustWindowRect's idea of it differed a little, and each click shrank the window.
+    void SizeWindowToOutput(const OutputSize& out) {
+        HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO scaled{sizeof(scaled)}, real{sizeof(real)};
+        GetMonitorInfoW(monitor, &scaled);
+        {
+            const DPI_AWARENESS_CONTEXT before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            GetMonitorInfoW(monitor, &real);
+            SetThreadDpiAwarenessContext(before);
         }
+        const int scaledW = scaled.rcMonitor.right - scaled.rcMonitor.left, realW = real.rcMonitor.right - real.rcMonitor.left;
+        const double scale = scaledW > 0 && realW > 0 ? static_cast<double>(realW) / scaledW : 1.0;
+        RECT window{}, client{};
+        GetWindowRect(hwnd_, &window);
+        GetClientRect(hwnd_, &client);
+        const int frameW = (window.right - window.left) - client.right, frameH = (window.bottom - window.top) - client.bottom;
+        const RECT& work = scaled.rcWork;
+        double w = out.width / scale, h = out.height / scale;
+        const double fit = std::min({1.0, (work.right - work.left - frameW) / w, (work.bottom - work.top - frameH) / h});
+        w *= fit;
+        h *= fit;
+        const int width = static_cast<int>(std::lround(w)) + frameW, height = static_cast<int>(std::lround(h)) + frameH;
+        // Keep it on the monitor: move it in if the new size would hang off the work area.
+        const int x = std::clamp(static_cast<int>(window.left), static_cast<int>(work.left), std::max<int>(work.left, work.right - width));
+        const int y = std::clamp(static_cast<int>(window.top), static_cast<int>(work.top), std::max<int>(work.top, work.bottom - height));
+        if (IsZoomed(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+        SetWindowPos(hwnd_, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     void TogglePanel() {
@@ -970,9 +995,10 @@ private:
     void KeepOutputShape(WPARAM edge, RECT* rect) {
         const OutputSize& out = kOutputSizes[settings.outputSize];
         if (!out.width) return;
-        RECT frame{0, 0, 0, 0};
-        AdjustWindowRect(&frame, WS_OVERLAPPEDWINDOW, FALSE);
-        const int frameW = frame.right - frame.left, frameH = frame.bottom - frame.top;
+        RECT window{}, client{};
+        GetWindowRect(hwnd_, &window);
+        GetClientRect(hwnd_, &client);
+        const int frameW = (window.right - window.left) - client.right, frameH = (window.bottom - window.top) - client.bottom;
         const int clientW = rect->right - rect->left - frameW, clientH = rect->bottom - rect->top - frameH;
         if (edge == WMSZ_TOP || edge == WMSZ_BOTTOM) {
             rect->right = rect->left + MulDiv(clientH, out.width, out.height) + frameW;
