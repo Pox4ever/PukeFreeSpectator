@@ -221,6 +221,7 @@ public:
         hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"PukeFreeSpectator", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                 r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, this);
         if (!hwnd_) return false;
+        if (const OutputSize& out = kOutputSizes[settings.outputSize]; out.width) SizeWindowToOutput(out);  // as it was left last time
         ShowWindow(hwnd_, SW_SHOW);
         wchar_t logPath[MAX_PATH] = {};
         if (GetEnvironmentVariableW(L"POX_VIEWER_LOG", logPath, MAX_PATH) > 0 && _wfopen_s(&log_, logPath, L"w") == 0 && log_)
@@ -468,10 +469,9 @@ private:
 
     // A separate window, so it isn't in the image OBS Game Capture records.
     void CreatePanel(HINSTANCE instance) {
-        // Also kept out of OBS Window and Display Capture. Tests can turn that off to photograph it.
-        wchar_t capturable[4] = {};
-        const bool hide = GetEnvironmentVariableW(L"POX_VIEWER_TEST_CAPTURABLE_PANEL", capturable, 4) == 0;
-        if (!panel_.Create(instance, hwnd_, hide, static_cast<int>(kMaxPresetName), [this](pox::PanelCmd cmd, int index, float value) { OnPanel(cmd, index, value); })) return;
+        // OBS Window and Display Capture see it like any other window. It used to be hidden from capture, which only
+        // kept it out of the player's own screenshots: OBS captures the viewer window, not this one.
+        if (!panel_.Create(instance, hwnd_,static_cast<int>(kMaxPresetName), [this](pox::PanelCmd cmd, int index, float value) { OnPanel(cmd, index, value); })) return;
         SyncPanel();
         panel_.Show(settings.panelVisible);
     }
@@ -527,6 +527,7 @@ private:
         s.bothEyes = settings.bothEyes;
         s.alignSeam = settings.alignSeam;
         s.undoVignette = settings.undoVignette;
+        s.matchBlur = settings.matchBlur;
         s.upright = settings.keepUpright;
         s.symmetric = settings.symmetric;
         s.gamma = settings.gammaFix;
@@ -626,6 +627,7 @@ private:
             case Cmd::BothEyes: settings.bothEyes = on; break;
             case Cmd::AlignSeam: settings.alignSeam = on; break;
             case Cmd::UndoVignette: settings.undoVignette = on; break;
+            case Cmd::MatchBlur: settings.matchBlur = on; break;
             case Cmd::Upright:
                 settings.keepUpright = on;
                 stabilizer_.Reset();
@@ -916,6 +918,7 @@ private:
             second.vMax = o.vMax;
             second.alignSeam = settings.alignSeam;
             second.undoVignette = settings.undoVignette;
+            second.matchBlur = settings.matchBlur;
             coveredFov = pox::PlaceEyes(source, info.position, other, o.position, view, &main, &second);
         }
         const pox::TanFov outputFov = pox::ComputeOutputFov(coveredFov, params.cropDeg, settings.symmetric, aspect);

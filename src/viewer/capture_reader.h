@@ -34,15 +34,20 @@ public:
     bool Next(SharedHeader* header, Frame* out) {
         const LONG64 seq = header->latestSeq;
         if (seq == lastSeq_ || seq == 0) return false;
-        const UINT slot = static_cast<UINT>(seq % kSlots);
-        const FrameInfo info = header->frames[slot];
+        UINT slot = static_cast<UINT>(seq % kSlots);
+        FrameInfo info = header->frames[slot];
         if (info.generation != openGeneration_ || header->producerPid != openPid_) {
             if (!OpenTargets(header, info.generation)) return false;
         }
+        // With a stuck fence nothing says when a copy is done, so take the oldest frame there is. In Into the Radius 2 a
+        // copy landed 31 ms after its frame was published (44 at most, at 60 frames a second), always before the third
+        // next frame. That slot is the next to be written, so it's only good until another frame is published.
+        const bool stuck = fence_->GetCompletedValue() == kFenceStuck;
+        if (stuck && !OlderFrame(header, kSlots - 1, &slot, &info)) return false;
         // Claim the slot, then make sure the layer hadn't already lapped us. The image and its pose must
         // come from the same frame, or the warp itself adds jitter.
         InterlockedExchange(&header->viewerReadingSlot, static_cast<LONG>(slot) + 1);
-        if (header->latestSeq >= seq + kSlots - 1) {
+        if (header->latestSeq >= seq + (stuck ? 1 : kSlots - 1)) {
             InterlockedExchange(&header->viewerReadingSlot, 0);
             return false;
         }
@@ -65,6 +70,23 @@ public:
     }
 
 private:
+    // The frame `back` frames before the newest of the open generation. Sequence numbers can skip a slot, which then
+    // holds an older frame, so the frames are ordered by their fence values, which only go up.
+    bool OlderFrame(const SharedHeader* header, int back, UINT* slot, FrameInfo* info) const {
+        FrameInfo frames[kSlots];
+        for (UINT i = 0; i < kSlots; ++i) frames[i] = header->frames[i];
+        for (UINT i = 0; i < kSlots; ++i) {
+            if (frames[i].generation != openGeneration_ || frames[i].fenceValue == 0) continue;
+            int newer = 0;
+            for (const FrameInfo& f : frames) newer += f.generation == openGeneration_ && f.fenceValue > frames[i].fenceValue;
+            if (newer != back) continue;
+            *slot = i;
+            *info = frames[i];
+            return true;
+        }
+        return false;
+    }
+
     // Opens another producer's textures. On failure (the header and the frame from different producers, for a moment
     // while two take turns), what was open stays open and usable, and nothing is marked as opened.
     bool OpenTargets(SharedHeader* header, int generation) {

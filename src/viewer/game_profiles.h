@@ -39,6 +39,7 @@ struct GameLook {
     bool bothEyes = true;      // the other eye fills what the main eye can't see
     bool alignSeam = true;     // line the eyes up at the join
     bool undoVignette = true;  // undo a game's own edge darkening (when measured), so the join doesn't show
+    bool matchBlur = false;    // blur the other eye at the join as much as a game blurs its eyes' outer parts
 };
 
 using IniLines = std::vector<std::pair<std::wstring, std::wstring>>;
@@ -60,7 +61,7 @@ struct LookSwitch {
 inline constexpr LookSwitch kLookSwitches[] = {
     {L"keepUpright", &GameLook::keepUpright}, {L"symmetric", &GameLook::symmetric}, {L"gammaFix", &GameLook::gammaFix},
     {L"fillEdges", &GameLook::fillEdges},     {L"bothEyes", &GameLook::bothEyes},   {L"alignSeam", &GameLook::alignSeam},
-    {L"undoVignette", &GameLook::undoVignette},
+    {L"undoVignette", &GameLook::undoVignette}, {L"matchBlur", &GameLook::matchBlur},
 };
 
 inline int Hundredths(float v) { return static_cast<int>(v * 100.0f + 0.5f); }

@@ -41,6 +41,8 @@ Controls: T shows or hides the controls panel. The presets (Wide, Narrow, Mild, 
 "Off" shows your head movement unchanged. "Custom" has sliders: click a preset under "Start from a preset" to load
 its values, adjust them, and save the result under a name if you like. In the panel you can pick your dominant eye, use both eyes for a wider view,
 blur-fill the black edges that appear when you turn fast, and set the output size for OBS.
+"Match the blur at the join" (under Eyes, off by default) helps in games that draw the edges of each eye blurred: there
+something crossing the join between the eyes can look doubled, sharp on one side and smeared on the other.
 
 Settings per game: a new game uses your general settings. While it runs, the panel shows its name with two buttons,
 "General settings" and "This game's own"; press X to swap between them and compare. The game's own start as a copy of

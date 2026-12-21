@@ -224,7 +224,9 @@ static int Render(const std::wstring& dir, int n, const std::wstring& out, float
     second.srv = otherSrv.Get();
     second.fov = {o.tanLeft, o.tanRight, o.tanUp, o.tanDown};
     second.uMax = o.uMax; second.vMax = o.vMax;
-    second.alignSeam = true;
+    second.alignSeam = GetEnvironmentVariableW(L"POX_LAB_NOALIGN", nullptr, 0) == 0;  // POX_LAB_NOALIGN=1: line-up off
+    second.undoVignette = GetEnvironmentVariableW(L"POX_LAB_NOUNDO", nullptr, 0) == 0;  // POX_LAB_NOUNDO=1: leave the edge darkening
+    second.matchBlur = GetEnvironmentVariableW(L"POX_LAB_MATCHBLUR", nullptr, 0) > 0;  // POX_LAB_MATCHBLUR=1: match the blur at the join
     const pox::TanFov covered = pox::PlaceEyes(source, info.position, other, o.position, view, &main, &second);
     pox::TanFov outFov = pox::ComputeOutputFov(covered, pox::PresetParams(preset).cropDeg, true, static_cast<float>(W) / H);
     if (zoom > 1) {
@@ -237,9 +239,19 @@ static int Render(const std::wstring& dir, int n, const std::wstring& out, float
     // POX_LAB_SINGLE=1 draws the main eye alone. 400 frames: the vignette is followed over about a second.
     const bool single = GetEnvironmentVariableW(L"POX_LAB_SINGLE", nullptr, 0) > 0;
     for (int i = 0; i < 400; ++i) warp.Render(ctx.Get(), rtv.Get(), W, H, main, outFov, !single, single ? nullptr : &second);
-    float undone = 0, measured = 0, shift = 0;
-    warp.ReadVignette(ctx.Get(), &undone, &measured, &shift);
+    float undone = 0, measured = 0, shift = 0, strips[16] = {};
+    warp.ReadVignette(ctx.Get(), &undone, &measured, &shift, strips);
     printf("vignette measured %.3f, undone %.3f, join moved in %.3f\n", measured, undone, shift);
+    printf("main/other brightness by 0.01 from the edge, vignette undone:");
+    for (float s : strips) printf(" %.2f", s);
+    printf("\n");
+    float rowDepth[pox::WarpRenderer::kSeamRows], rowClarity[pox::WarpRenderer::kSeamRows];
+    if (warp.ReadSeamRows(ctx.Get(), rowDepth, rowClarity)) {
+        printf("rows top to bottom, metres (* = this row had its own answer):");
+        for (int r = 0; r < pox::WarpRenderer::kSeamRows; ++r) printf(" %.1f%s", 1.0f / std::max(rowDepth[r], 1e-3f), rowClarity[r] > 0 ? "*" : "");
+        printf("\n");
+    }
+    if (second.matchBlur) printf("blur level for the other eye at the join: %.2f\n", warp.ReadBlurLevel(ctx.Get()));
     printf("seam inverse depth %.3f /m (%.2f m)\n", warp.ReadSeamDepth(ctx.Get()), 1.0f / std::max(warp.ReadSeamDepth(ctx.Get()), 1e-3f));
     ctx->CopyResource(staging.Get(), target.Get());
     D3D11_MAPPED_SUBRESOURCE m{};

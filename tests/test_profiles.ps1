@@ -8,7 +8,7 @@ param([string]$Dir = '')
 if (-not $Dir) { $Dir = Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) 'profiles' }
 $presets = 'Off', 'Mild', 'Wide', 'Narrow', 'Strong', 'Custom'
 $sliders = @{ customDeadZone = 3000; customInside = 500; customOutside = 10000; customCrop = 3500 }  # hundredths
-$switches = 'symmetric', 'bothEyes', 'alignSeam', 'undoVignette', 'fillEdges', 'gammaFix', 'keepUpright'
+$switches = 'symmetric', 'bothEyes', 'alignSeam', 'undoVignette', 'matchBlur', 'fillEdges', 'gammaFix', 'keepUpright'
 $script:fail = 0
 function Bad($file, $what) { "FAIL $($file): $what"; $script:fail++ }
 $owner = @{}

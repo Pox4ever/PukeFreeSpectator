@@ -173,6 +173,7 @@ public:
     virtual SourceDesc Describe(void* texture) = 0;
     virtual bool CreateTargets(UINT width, UINT height, DXGI_FORMAT format, DWORD pid, int generation, bool withOther) = 0;
     virtual bool Copy(const CopyJob* jobs, int count, UINT slot, uint64_t fenceValue, int part = 0) = 0;
+    virtual bool FenceStuck() = 0;  // see pox::kFenceStuck
 };
 
 class D3D11Backend final : public Backend {
@@ -244,6 +245,7 @@ public:
         context_->Flush();
         return true;
     }
+    bool FenceStuck() override { return fence_ && fence_->GetCompletedValue() == pox::kFenceStuck; }
 
 private:
     struct HandleCloser {
@@ -273,6 +275,7 @@ public:
                 return false;
             lists_[i]->Close();
         }
+        if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done_)))) return false;
         idleEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         return idleEvent_ != nullptr;
     }
@@ -308,7 +311,6 @@ public:
             handle.reset(h);
             return true;
         };
-        for (UINT i = 0; i < kLists; ++i) slotFence_[i] = 0;
         for (UINT i = 0; i < pox::kSlots; ++i) {
             if (!make(targets_[i], handles_[i], pox::SharedObjectName(pid, generation, pox::SlotName(i).c_str()))) return false;
             others_[i].Reset();
@@ -321,13 +323,12 @@ public:
         if (FAILED(device_->CreateSharedHandle(fence_.Get(), nullptr, GENERIC_ALL, pox::SharedObjectName(pid, generation, L"f").c_str(), &h)))
             return false;
         fenceHandle_.reset(h);
-        lastFence_ = 0;
         return true;
     }
     bool Copy(const CopyJob* jobs, int count, UINT slot, uint64_t fenceValue, int part) override {
         const UINT l = slot * 2 + (part ? 1 : 0);
         // Never stall the game. If this list's last copy hasn't finished, skip the frame.
-        if (fence_->GetCompletedValue() < slotFence_[l]) return false;
+        if (done_->GetCompletedValue() < listDone_[l]) return false;
         if (FAILED(allocators_[l]->Reset()) || FAILED(lists_[l]->Reset(allocators_[l].Get(), nullptr))) return false;
 
         // Both eyes can be the same subresource (side by side), which may only be transitioned once.
@@ -368,16 +369,15 @@ public:
 
         ID3D12CommandList* lists[] = {lists_[l].Get()};
         queue_->ExecuteCommandLists(1, lists);
-        if (FAILED(queue_->Signal(fence_.Get(), fenceValue))) return false;
-        slotFence_[l] = fenceValue;
-        lastFence_ = fenceValue;
-        return true;
+        if (SUCCEEDED(queue_->Signal(done_.Get(), doneValue_ + 1))) listDone_[l] = ++doneValue_;
+        return SUCCEEDED(queue_->Signal(fence_.Get(), fenceValue));
     }
+    bool FenceStuck() override { return fence_ && fence_->GetCompletedValue() == pox::kFenceStuck; }
 
 private:
     void WaitIdle() {
-        if (!fence_ || !idleEvent_ || fence_->GetCompletedValue() >= lastFence_) return;
-        if (SUCCEEDED(fence_->SetEventOnCompletion(lastFence_, idleEvent_))) WaitForSingleObject(idleEvent_, 1000);
+        if (!done_ || !idleEvent_ || done_->GetCompletedValue() >= doneValue_) return;
+        if (SUCCEEDED(done_->SetEventOnCompletion(doneValue_, idleEvent_))) WaitForSingleObject(idleEvent_, 1000);
     }
     struct HandleCloser {
         void operator()(void* h) const { if (h) CloseHandle(h); }
@@ -394,8 +394,11 @@ private:
     Handle handles_[pox::kSlots];
     Handle otherHandles_[pox::kSlots];
     Handle fenceHandle_;
-    uint64_t slotFence_[kLists] = {};
-    uint64_t lastFence_ = 0;
+    // The layer's own record of which copies are done, apart from the shared fence: that one can get stuck, and reusing
+    // a command list or freeing a texture that's still in use could take the game down.
+    ComPtr<ID3D12Fence> done_;
+    uint64_t listDone_[kLists] = {};
+    uint64_t doneValue_ = 0;
     HANDLE idleEvent_ = nullptr;
 };
 
@@ -450,6 +453,7 @@ struct State {
     int64_t viewFormat = 0;
     int generation = 0;
     uint64_t fenceValue = 0;
+    uint64_t remadeMs = 0;  // when a stuck fence last made us start over
     PendingFrame pending;  // the frame before the current one, copied at the next xrEndFrame (the "late" way)
 
     // Copying as the game releases an image (the "release" way): where the last frame's views were in their swapchains,
@@ -716,7 +720,12 @@ void Publish(const PendingFrame& f, bool useStaged) {
                       other.desc.sampleCount == 1 && ToTypeless(other.desc.format) == family && other.viewFormat == main.viewFormat;
     const int64_t viewFormat = main.viewFormat;
     const UINT w = both ? std::max(main.w, other.w) : main.w, h = both ? std::max(main.h, other.h) : main.h;
-    if (w > g.targetWidth || h > g.targetHeight || family != g.targetFormat || viewFormat != g.viewFormat || (both && !g.targetsHaveOther)) {
+    const bool stuck = g.targetWidth != 0 && GetTickCount64() - g.remadeMs >= pox::kRemakeIntervalMs && g.backend->FenceStuck();
+    if (stuck) {
+        g.remadeMs = GetTickCount64();
+        Log("a program reading the frames was killed, which leaves the shared fence stuck; making new textures");
+    }
+    if (stuck || w > g.targetWidth || h > g.targetHeight || family != g.targetFormat || viewFormat != g.viewFormat || (both && !g.targetsHaveOther)) {
         const UINT newW = std::max(w, g.targetWidth), newH = std::max(h, g.targetHeight);
         const int generation = static_cast<int>(header->generation) + 1;
         const DWORD pid = GetCurrentProcessId();
@@ -840,6 +849,7 @@ XRAPI_ATTR XrResult XRAPI_CALL HookCreateSession(XrInstance instance, const XrSe
             g.lastViewCount = 0;
         }
         g.broken = false;
+        g.remadeMs = 0;
         g.targetWidth = g.targetHeight = 0;
         g.targetsHaveOther = false;
         g.targetFormat = DXGI_FORMAT_UNKNOWN;

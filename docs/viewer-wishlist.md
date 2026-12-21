@@ -10,8 +10,8 @@ option to use it as a fallback, and "Show overlays" still uses it.
 ## 2. Buttons that OBS doesn't capture
 
 Built. A separate control panel (`T`) holds the presets and options. It's a separate window, and Game Capture only
-copies the viewer's swap chain, so it can't appear there. It's also marked `WDA_EXCLUDEFROMCAPTURE`, so Window and
-Display Capture should skip it, though that hasn't been checked in OBS.
+copies the viewer's swap chain, so it can't appear there. Window and Display Capture see it like any window (it was
+marked `WDA_EXCLUDEFROMCAPTURE` until 2026-12-21, which only kept it out of the player's own screenshots).
 
 ## 3. Named presets
 
@@ -145,6 +145,44 @@ live the user found it worse than one depth per row: branches broke apart at the
 findings in it hold for the per-row join too, untried there: the depth is along the main eye's axis but used along the
 output view's (10-25% off at the sides when the view lags 12 degrees), and a dark branch against the sky can be handed
 over to the other eye as if it were the picture darkening toward its edge, leaving its outlines.
+
+Blurry edges (2026-12-21, tried and undone): The Midnight Walk draws each eye's outer part at lower resolution: at
+the main eye's edge its fine detail was 30-50% of the other eye's at the same place, about 90% some 0.2 (of the main
+eye's width) further in. A tree across the join showed blurred beside sharp. Moving the join inward to where the main
+eye is sharp (measured per strip in `cs_vignette`, 0.16-0.20 there, Into the Radius 2 unchanged) removed that, but put
+the join over near things in the middle of the picture (a log about a metre away), which bent and ghosted there:
+worse. Instead, the switch "Match the blur at the join" (`matchBlur`, off by default, per game): `cs_blur` finds the
+blur level at which the other eye's fine detail matches the main eye's just inside its edge (0.02-0.05), followed
+slowly, and the drawing samples the other eye at that level at the join, back to sharp 0.12 past the main eye's edge.
+Measured on grabbed frames: The Midnight Walk 1.7-2.1, Into the Radius 2 0-0.15. A dark band that seemed to sit at the
+join there was the tree itself (the other eye alone shows it too). seam_lab: `POX_LAB_MATCHBLUR=1`, and it prints each
+row's join depth and the brightness strips.
+
+Join depth in dark scenes (2026-12-21): The Midnight Walk's pause menu (black with light text, a few metres away)
+was doubled with "Line up the eyes at the join" on and nearly right with it off. Games' pictures are read through an
+sRGB view, so the search compared linear light: the dark menu fell under the "black lens mask" cut-off (0.004 linear
+is 12/255 in the picture) and bright fog alone picked 0.4-0.5 m. Now the search compares the square root of linear
+(close to how bright it looks), with the game's edge darkening undone, and leaves out the mask by the copy's coverage
+where it's known. A row whose best fit is the nearest depth tried (25 cm) is a brightness slope, not an answer, and
+borrows from its neighbours. Menu rows now 4-8 m; Into the Radius 2 grabs unchanged to the eye.
+
+Cracks in the blur fill, a colour step at the join, doubling with the undoing off (2026-12-21, The Midnight Walk):
+- The fill took the first blur level with enough picture, which drew a line at every change of level. `Fill` now fades
+  from each level into the next, and from one eye's fill into the other's by how far away their picture is.
+- The game's filters mix black into the outermost ~30 of 3072 texels, a dark line beside the fill. `cs_rim` measures
+  whether a picture has such a rim (Into the Radius 2 hasn't) and `cs_trim` leaves it out of the coverage like the mask.
+- `cs_tint` measures main/other per colour at 24 heights just inside the join, after the vignette, and the other eye is
+  multiplied by it there, letting go over a third of the main eye's width.
+- The vignette is always measured and always left out when the eyes are compared, also when it isn't undone in the
+  picture. Then the brightness step at the join still shows, but nothing is doubled.
+- `GlowMatch`: a glow is drawn from what each eye sees, so beside a light it can be much brighter in one eye, which one
+  correction per height can't follow (nor quickly enough while the head turns). The main eye's blurred light (1/80 of
+  the width) is brought to the other eye's at the join and let go over 0.3 of the width inward. Detail isn't touched, so
+  nothing doubles. On a small glow of 50 or 130 against 80 the join was up to 2.4x as sharp as the glow itself; now it
+  adds nothing (`TestGlowAtJoin`). A blur of 1/40 was too coarse. Limited to 1.57x, for near things that sit in a
+  different place in each eye; no halos seen in the saved Midnight Walk and Into the Radius 2 pictures.
+
+Drawing costs about 0.7 ms per frame on an RTX 5090 (0.5 before), starting up 0.6 s (0.3 before).
 
 ## 7. Distance-aware stabilization (parked: measured no gain)
 

@@ -33,7 +33,7 @@ namespace pox {
 enum class PanelCmd {
     None, Preset, EditCopy, DeletePreset, Eye, BothEyes, AlignSeam, UndoVignette, Upright, Symmetric, Gamma, FillEdges,
     Compositor, ShowOverlays, MirrorFallback, OutputSize, Fullscreen, Slider, BackToDefaults, SavePreset, Closed,
-    GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom,
+    GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom, MatchBlur,
 };
 
 struct PanelState {
@@ -60,7 +60,7 @@ struct PanelState {
     std::vector<SliderState> sliders;  // shown while `custom`
     std::vector<int> startFrom;        // presets (indexes into `presets`) whose values Custom can start from
     int eye = 0;
-    bool bothEyes = false, alignSeam = false, undoVignette = false;
+    bool bothEyes = false, alignSeam = false, undoVignette = false, matchBlur = false;
     bool upright = false, symmetric = false, gamma = false, fillEdges = false;
     bool compositor = false, showOverlays = false, mirrorFallback = false, fullscreen = false, startWithSteamVR = false;
     std::vector<Choice> outputSizes;
@@ -79,7 +79,7 @@ public:
         ReleaseBitmap();
     }
 
-    bool Create(HINSTANCE instance, HWND owner, bool hideFromCapture, int maxNameLength, Handler handler) {
+    bool Create(HINSTANCE instance, HWND owner, int maxNameLength, Handler handler) {
         handler_ = std::move(handler);
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.GetAddressOf())) ||
             FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf()))))
@@ -114,7 +114,6 @@ public:
             DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
             DwmSetWindowAttribute(hwnd_, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
             DwmSetWindowAttribute(hwnd_, 36 /* DWMWA_TEXT_COLOR */, &captionText, sizeof(captionText));
-            if (hideFromCapture) SetWindowDisplayAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE);
             edit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd_, nullptr, instance, nullptr);
             SendMessageW(edit_, EM_SETLIMITTEXT, maxNameLength, 0);
             SetWindowLongPtrW(edit_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
@@ -316,6 +315,7 @@ private:
         toggle(L"Other eye fills the side", L"D", PanelCmd::BothEyes, state_.bothEyes);
         toggle(L"Line up the eyes at the join", L"", PanelCmd::AlignSeam, state_.alignSeam, state_.bothEyes);
         toggle(L"Undo the game's edge darkening", L"", PanelCmd::UndoVignette, state_.undoVignette, state_.bothEyes);
+        toggle(L"Match the blur at the join", L"", PanelCmd::MatchBlur, state_.matchBlur, state_.bothEyes);
         close(4);
 
         open(L"Picture");

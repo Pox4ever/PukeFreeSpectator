@@ -256,7 +256,10 @@ public:
 private:
     bool Ensure(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& src, bool both, pox::SharedHeader* h) {
         const DXGI_FORMAT family = Typeless(src.Format);
-        if (device == device_.Get() && src.Width == width_ && src.Height == height_ && family == family_ && (!both || hasOthers_)) return true;
+        // A stuck fence (see pox::kFenceStuck) means starting over with new textures.
+        const bool stuck = fence_ && GetTickCount64() - remadeMs_ >= pox::kRemakeIntervalMs && fence_->GetCompletedValue() == pox::kFenceStuck;
+        if (stuck) remadeMs_ = GetTickCount64();
+        if (!stuck && device == device_.Get() && src.Width == width_ && src.Height == height_ && family == family_ && (!both || hasOthers_)) return true;
         // Rate-limited: if creating fails, don't retry every frame.
         const uint64_t now = GetTickCount64();
         if (lastFailMs_ && now - lastFailMs_ < 5000) return false;
@@ -326,7 +329,7 @@ private:
     pox::SharedMapping mapping_;
     bool mappingOpen_ = false, mappingFailed_ = false;
     LONG64 lastPublished_ = 0;
-    uint64_t otherMs_ = 0, lastFailMs_ = 0;
+    uint64_t otherMs_ = 0, lastFailMs_ = 0, remadeMs_ = 0;
     DWORD kindPid_ = 0;
     pox::Producer kind_ = pox::Producer::None;
     ComPtr<ID3D11Device> device_;

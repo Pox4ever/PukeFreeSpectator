@@ -42,5 +42,5 @@ A check runs on every Pull Request. To run it yourself: `tests\test_profiles.ps1
 | `presetName` | `Off`, `Mild`, `Wide`, `Narrow`, `Strong` or `Custom` |
 | `customDeadZone`, `customInside`, `customOutside`, `customCrop` | The sliders, times 100. Only used with `Custom` |
 | `symmetric` | 1 shows equally far up and down, 0 sits lower, as the headset's own view does |
-| `bothEyes`, `alignSeam`, `undoVignette` | The three switches under "Eyes" |
+| `bothEyes`, `alignSeam`, `undoVignette`, `matchBlur` | The four switches under "Eyes" |
 | `fillEdges`, `gammaFix`, `keepUpright` | Blur-fill, gamma fix, level horizon |

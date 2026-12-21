@@ -32,7 +32,7 @@ a preset and adjusted with the sliders.*
 - **Stabilization presets:** Off, Mild, Wide, Narrow, Strong, or Custom with sliders. Custom can start from any preset.
   Your own presets can be saved.
 - **Both eyes:** the other eye fills the side for a wider view, lined up at the join, with the game's edge darkening
-  undone.
+  undone. For games that draw their eyes' edges blurred, "Match the blur at the join" softens the other eye there too.
 - **Settings per game**, kept apart from the general ones, and shareable as text (Copy / Paste). Some games come with
   ready-made settings in [`profiles`](profiles/README.md).
 - **For OBS:** a fixed output size (720p, 1080p, 1440p), blur-filled black edges when the player turns fast, and a

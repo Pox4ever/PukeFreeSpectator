@@ -150,7 +150,8 @@ with red (left) and blue (right) markers and known poses. Use it to check the pa
 
 ## Measuring instead of guessing
 
-`build\capture_probe.exe out.csv 20` records 20 s of picture motion and poses. **Close the viewer first.** Move only the
+`build\capture_probe.exe out.csv 20` records 20 s of picture motion and poses. **Close the viewer first**, or add
+`--passive` to read along with it. Move only the
 head, no thumbsticks: stick motion isn't in the head pose and looks like a capture fault. Then, in `tools/lab`:
 
 | Script | Tells you | Good |
@@ -170,6 +171,12 @@ light band.
 
 ## Known traps
 
+- **Never kill a program that reads the shared frames** (the viewer, `capture_probe`, `seam_lab`; `timeout` kills too). It
+  leaves the shared fence at `UINT64_MAX` for good (measured on D3D11 and D3D12; a normal exit doesn't), so waits return
+  at once and the reader gets each slot's old picture: exactly 4 frames behind its pose, which looks like no stabilizing
+  at all until the game restarts. The installer used to do this. Now every source makes new textures when it sees it
+  (`kFenceStuck`), the reader takes the oldest frame meanwhile (which also covers an older layer in a running game), and
+  the installers ask the viewer to close first. `layer.log` says "a program reading the frames was killed".
 - **RTSS** (RivaTuner) patches DXGI Present in every program and can freeze OBS Game Capture of the viewer.
   `src/viewer/rtss_guard.h` undoes it.
 - **The layer copies each image when the game releases it** (`xrReleaseSwapchainImage`), on the game's own queue,

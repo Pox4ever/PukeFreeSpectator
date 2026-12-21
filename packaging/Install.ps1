@@ -31,7 +31,14 @@ try {
 
     # A running viewer would hold its files; it's safe to close.
     $viewer = Get-Process pox_viewer -ErrorAction SilentlyContinue
-    if ($viewer -and -not $testing) { Write-Host 'Closing the running viewer...'; $viewer | Stop-Process -Force; Start-Sleep -Milliseconds 500 }
+    if ($viewer -and -not $testing) {
+        # Ask first: killing it leaves what it shares with a running game in a bad state, which older layers don't notice.
+        Write-Host 'Closing the running viewer...'
+        $viewer | ForEach-Object { [void]$_.CloseMainWindow() }
+        $viewer | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+        $viewer | Where-Object { -not $_.HasExited } | Stop-Process -Force
+        Start-Sleep -Milliseconds 500
+    }
 
     New-Item -ItemType Directory -Force -Path $target | Out-Null
     # Leftovers from an earlier update (files that were in use then) can go now, if nothing holds them any more.

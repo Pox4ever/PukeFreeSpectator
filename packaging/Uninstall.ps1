@@ -18,7 +18,14 @@ try {
     $target = Join-Path $env:ProgramFiles 'PukeFreeSpectator'
 
     $viewer = Get-Process pox_viewer -ErrorAction SilentlyContinue
-    if ($viewer) { Write-Host 'Closing the running viewer...'; $viewer | Stop-Process -Force; Start-Sleep -Milliseconds 500 }
+    if ($viewer) {
+        # Ask first: killing it leaves what it shares with a running game in a bad state, which older layers don't notice.
+        Write-Host 'Closing the running viewer...'
+        $viewer | ForEach-Object { [void]$_.CloseMainWindow() }
+        $viewer | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+        $viewer | Where-Object { -not $_.HasExited } | Stop-Process -Force
+        Start-Sleep -Milliseconds 500
+    }
 
     # The capture driver, if it was registered with SteamVR (Quest + Virtual Desktop setups).
     $vrpaths = Join-Path $env:LOCALAPPDATA 'openvr\openvrpaths.vrpath'

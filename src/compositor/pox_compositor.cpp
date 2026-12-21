@@ -213,7 +213,10 @@ public:
             if (od.Width != d.Width || od.Height != d.Height || ToTypeless(od.Format) != family || od.SampleDesc.Count > 1) otherSource = nullptr;
         }
         const bool withOther = otherSource != nullptr || hasOther_;
-        if (!device_ || d.Width != width_ || d.Height != height_ || family != family_ || viewFormat != viewFormat_ || withOther != hasOther_) {
+        // A stuck fence (see pox::kFenceStuck) means starting over with new textures.
+        const bool stuck = fence_ && now - remadeMs_ >= pox::kRemakeIntervalMs && fence_->GetCompletedValue() == pox::kFenceStuck;
+        if (stuck) remadeMs_ = now;
+        if (stuck || !device_ || d.Width != width_ || d.Height != height_ || family != family_ || viewFormat != viewFormat_ || withOther != hasOther_) {
             if (!Create(ctx, d.Width, d.Height, family, viewFormat, withOther, h)) return;
         }
         if (!system_ && !LoadSystem()) return;
@@ -376,7 +379,7 @@ private:
     HANDLE handles_[pox::kSlots] = {};
     HANDLE otherHandles_[pox::kSlots] = {};
     HANDLE fenceHandle_ = nullptr;
-    uint64_t fenceValue_ = 0;
+    uint64_t fenceValue_ = 0, remadeMs_ = 0;
     LUID adapterLuid_{};
     UINT width_ = 0, height_ = 0;
     DXGI_FORMAT family_ = DXGI_FORMAT_UNKNOWN, viewFormat_ = DXGI_FORMAT_UNKNOWN;

@@ -1235,6 +1235,166 @@ static void TestMaskFill(IDXGIAdapter* adapter) {
     }
 }
 
+// What The Midnight Walk's pictures have: a slanted black mask at the outer corner, a rim about 1% wide drawn half as
+// bright, and slightly different colours in the two eyes. The scene is one flat colour, so in the output, turned to
+// where the pictures end, nothing may change abruptly: not at the mask, the rim, the fill or the join.
+static void TestNoLinesInFill(IDXGIAdapter* adapter) {
+    puts("-- both eyes, slanted mask, dark rim and a colour difference: no lines");
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    CHECK(SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx)));
+    const int size = 2048, rim = 16;
+    ComPtr<ID3D11Texture2D> eyeTex[2], out;
+    ComPtr<ID3D11ShaderResourceView> eyeSrv[2];
+    ComPtr<ID3D11RenderTargetView> outRtv;
+    for (int eye = 0; eye < 2; ++eye) {
+        std::vector<uint32_t> px(static_cast<size_t>(size) * size);
+        for (int y = 0; y < size; ++y) {
+            const int mask = std::max(0, 300 - y / 3);  // from the outer top corner down to 0 at 900
+            for (int x = 0; x < size; ++x) {
+                const int outer = (eye == 0 ? x : size - 1 - x) - mask, inner = eye == 0 ? size - 1 - x : x;
+                const int in = std::min({outer, inner, y, size - 1 - y});
+                if (outer < 0) continue;  // black
+                const float k = in < rim ? 0.4f + 0.6f * in / rim : 1.0f;
+                const uint32_t r = static_cast<uint32_t>((eye == 0 ? 138 : 120) * k), g = static_cast<uint32_t>(120 * k);
+                px[static_cast<size_t>(y) * size + x] = 0xff000000u | g << 16 | g << 8 | r;
+            }
+        }
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = d.Height = size;
+        d.MipLevels = d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA data{px.data(), size * 4, 0};
+        CHECK(SUCCEEDED(device->CreateTexture2D(&d, &data, &eyeTex[eye])));
+        CHECK(SUCCEEDED(device->CreateShaderResourceView(eyeTex[eye].Get(), nullptr, &eyeSrv[eye])));
+        d.Width = 640;
+        d.Height = 360;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (eye == 0) {
+            CHECK(SUCCEEDED(device->CreateTexture2D(&d, nullptr, &out)));
+            CHECK(SUCCEEDED(device->CreateRenderTargetView(out.Get(), nullptr, &outRtv)));
+        }
+    }
+    const pox::TanFov fov[2] = {{-1.376f, 0.839f, 0.966f, -1.428f}, {-0.839f, 1.376f, 0.966f, -1.428f}};
+    const float pos[2][3] = {{-0.032f, 0, 0}, {0.032f, 0, 0}};
+    for (int mainEye : {0, 1})
+    for (float turn : {0.0f, 25.0f}) {
+        const int otherEye = mainEye ^ 1;
+        pox::WarpRenderer::Eye main;
+        main.srv = eyeSrv[mainEye].Get();
+        main.fov = fov[mainEye];
+        pox::WarpRenderer::SecondEye second;
+        second.srv = eyeSrv[otherEye].Get();
+        second.fov = fov[otherEye];
+        const pox::Quat view = pox::FromAxisAngle(0, 1, 0, pox::Radians(otherEye == 0 ? turn : -turn));
+        const pox::TanFov covered = pox::PlaceEyes(pox::Quat{}, pos[mainEye], pox::Quat{}, pos[otherEye], view, &main, &second);
+        const pox::TanFov outFov = pox::ComputeOutputFov(covered, 0.0f, true, 640.0f / 360.0f);
+        pox::WarpRenderer warp;
+        CHECK(warp.Init(device.Get()));
+        for (int k = 0; k < 300; ++k) warp.Render(ctx.Get(), outRtv.Get(), 640, 360, main, outFov, true, &second);
+        ID3D11RenderTargetView* none = nullptr;
+        ctx->OMSetRenderTargets(1, &none, nullptr);
+        const auto image = ReadBack(device.Get(), ctx.Get(), out.Get());
+        int step = 0, atX = 0, atY = 0;
+        const auto apart = [](const Rgba& a, const Rgba& b) { return std::max({abs(a.r - b.r), abs(a.g - b.g), abs(a.b - b.b)}); };
+        for (int y = 1; y < 360; ++y) {
+            for (int x = 1; x < 640; ++x) {
+                const size_t i = static_cast<size_t>(y) * 640 + x;
+                const int s = std::max(apart(image[i], image[i - 1]), apart(image[i], image[i - 640]));
+                if (s > step) { step = s; atX = x; atY = y; }
+            }
+        }
+        printf("   main eye %s, turned %.0f: largest step between neighbouring pixels %d of 255, at %d, %d\n", mainEye == 0 ? "left" : "right", turn, step, atX, atY);
+        CHECK(step <= 5);
+    }
+}
+
+// A game draws the glow around a light from what each eye sees, so near the join it can be a lot brighter in one eye. One
+// correction per height can't follow that. The join mustn't show as an edge in the glow.
+static void TestGlowAtJoin(IDXGIAdapter* adapter) {
+    puts("-- both eyes, a glow at the join that's brighter in one eye: no edge");
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    CHECK(SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx)));
+    const int size = 2048;
+    const pox::TanFov fov[2] = {{-1.376f, 0.839f, 0.966f, -1.428f}, {-0.839f, 1.376f, 0.966f, -1.428f}};
+    const float pos[2][3] = {{-0.032f, 0, 0}, {0.032f, 0, 0}};
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = 640;
+    d.Height = 360;
+    d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> out;
+    ComPtr<ID3D11RenderTargetView> outRtv;
+    CHECK(SUCCEEDED(device->CreateTexture2D(&d, nullptr, &out)));
+    CHECK(SUCCEEDED(device->CreateRenderTargetView(out.Get(), nullptr, &outRtv)));
+    double alike = 0;  // how sharp the glow is by itself: the strongest edge with the same glow in both eyes
+    for (int mainEye : {0, 1})
+    for (float mainGlow : {80.0f, 50.0f, 65.0f, 95.0f, 130.0f}) {
+        const int otherEye = mainEye ^ 1;
+        ComPtr<ID3D11Texture2D> eyeTex[2];
+        ComPtr<ID3D11ShaderResourceView> eyeSrv[2];
+        const float centre = mainEye == 0 ? 0.839f : -0.839f;  // where the main eye's picture ends
+        for (int eye = 0; eye < 2; ++eye) {
+            std::vector<uint32_t> px(static_cast<size_t>(size) * size);
+            const float glow = eye == mainEye ? mainGlow : 80.0f;
+            for (int y = 0; y < size; ++y) {
+                for (int x = 0; x < size; ++x) {
+                    const float tx = fov[eye].left + (x + 0.5f) / size * (fov[eye].right - fov[eye].left) - centre;
+                    const float ty = fov[eye].up + (y + 0.5f) / size * (fov[eye].down - fov[eye].up);
+                    // Dithered, so 8-bit steps don't count as edges.
+                    const float v = 60 + glow * std::exp(-(tx * tx + ty * ty) / (2 * 0.12f * 0.12f)) + ((x * 7 + y * 13) % 16) / 16.0f;
+                    const uint32_t r = static_cast<uint32_t>(v), b = static_cast<uint32_t>(v * 0.6f);
+                    px[static_cast<size_t>(y) * size + x] = 0xff000000u | b << 16 | r << 8 | r;
+                }
+            }
+            D3D11_TEXTURE2D_DESC e = d;
+            e.Width = e.Height = size;
+            e.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            const D3D11_SUBRESOURCE_DATA data{px.data(), size * 4, 0};
+            CHECK(SUCCEEDED(device->CreateTexture2D(&e, &data, &eyeTex[eye])));
+            CHECK(SUCCEEDED(device->CreateShaderResourceView(eyeTex[eye].Get(), nullptr, &eyeSrv[eye])));
+        }
+        pox::WarpRenderer::Eye main;
+        main.srv = eyeSrv[mainEye].Get();
+        main.fov = fov[mainEye];
+        pox::WarpRenderer::SecondEye second;
+        second.srv = eyeSrv[otherEye].Get();
+        second.fov = fov[otherEye];
+        const pox::TanFov covered = pox::PlaceEyes(pox::Quat{}, pos[mainEye], pox::Quat{}, pos[otherEye], pox::Quat{}, &main, &second);
+        const pox::TanFov outFov = pox::ComputeOutputFov(covered, 0.0f, true, 640.0f / 360.0f);
+        pox::WarpRenderer warp;
+        CHECK(warp.Init(device.Get()));
+        for (int k = 0; k < 300; ++k) warp.Render(ctx.Get(), outRtv.Get(), 640, 360, main, outFov, true, &second);
+        ID3D11RenderTargetView* none = nullptr;
+        ctx->OMSetRenderTargets(1, &none, nullptr);
+        const auto image = ReadBack(device.Get(), ctx.Get(), out.Get());
+        // An edge: the brightness changes more over 16 pixels than it does over the 16 on either side.
+        double worst = 0;
+        int atX = 0, atY = 0;
+        const auto mean = [&](int x, int y) {
+            double total = 0;
+            for (int dy = -2; dy <= 2; ++dy)
+                for (int dx = -2; dx <= 2; ++dx) total += image[static_cast<size_t>(y + dy) * 640 + x + dx].g;
+            return total / 25;
+        };
+        for (int y = 4; y < 356; y += 4) {
+            for (int x = 40; x < 600; x += 2) {
+                const double a = mean(x - 24, y), b = mean(x - 8, y), c = mean(x + 8, y), e = mean(x + 24, y);
+                const double edge = std::fabs((c - b) - 0.5 * ((b - a) + (e - c)));
+                if (edge > worst) { worst = edge; atX = x; atY = y; }
+            }
+        }
+        printf("   main eye %s, its glow %.0f against 80: strongest edge %.1f of 255, at %d, %d\n", mainEye == 0 ? "left" : "right", mainGlow, worst, atX, atY);
+        if (mainGlow == 80.0f) alike = worst;
+        else CHECK(worst < 1.25 * alike * std::max(1.0f, mainGlow / 80.0f));
+    }
+}
+
 // Deep shadow can be exactly black, like the runtime's lens mask. It must stay black: taking it for the mask let the
 // other eye's shifted picture show through the middle of the main eye's (doubled stairs in Into the Radius 2). The
 // mask itself, at the picture's edge, must still be filled.
@@ -1445,11 +1605,11 @@ static void TestGameProfiles() {
     general = pox::GameLook{};
     general.gammaFix = true;
     const std::wstring text = load(L"J\u00F6rd.exe").Text(look);
-    CHECK(pox::ParseProfile(text).size() == 10);  // name, exe, the preset and all seven switches
+    CHECK(pox::ParseProfile(text).size() == 11);  // name, exe, the preset and all eight switches
     look.presetName = L"Custom";
     look.custom.deadZoneDeg = 12.5f;
     const pox::PastedProfile pasted = pox::ReadPasted(L"try this:\n```ini\n" + load(L"J\u00F6rd.exe").Text(look) + L"```\nhave fun");
-    CHECK(pasted.Ok() && pasted.name == L"J\u00F6rd" && pasted.settings.size() == 12);
+    CHECK(pasted.Ok() && pasted.name == L"J\u00F6rd" && pasted.settings.size() == 13);
     load(L"J\u00F6rd.exe").Replace(pasted);
     back = general;
     load(L"j\u00F6rd.exe").Apply(&back);
@@ -1499,8 +1659,190 @@ static void TestDisabledGame(fake::Layer& l) {
     CHECK(reinterpret_cast<void*>(l.createSession) == reinterpret_cast<void*>(fake::CreateSession));
 }
 
+// Killing a program that has the shared fence open leaves the fence stuck at its highest value for good, so every wait
+// on it returns at once (measured on both APIs; closing it normally doesn't). The installer used to kill the viewer, and
+// a viewer opened again during the same game then read each slot before its picture was there: 4 frames old, under the
+// new pose. The layer must notice and make new textures, and until it does the reader must still pair pictures with poses.
+static int HoldFenceAndDie(DWORD pid, int generation) {
+    ComPtr<IDXGIFactory1> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    factory->EnumAdapters1(0, &adapter);
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Fence> fence;
+    HANDLE handle = nullptr;
+    if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return 3;
+    if (FAILED(device->OpenSharedHandleByName(pox::SharedObjectName(pid, generation, L"f").c_str(), GENERIC_ALL, &handle))) return 4;
+    if (FAILED(device->OpenSharedHandle(handle, IID_PPV_ARGS(&fence)))) return 5;
+    TerminateProcess(GetCurrentProcess(), 77);
+    return 6;
+}
+static bool KillAReader(int generation) {
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring command = L"\"" + std::wstring(exe) + L"\" --hold-fence " + std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(generation);
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return false;
+    WaitForSingleObject(pi.hProcess, 20000);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 77;
+}
+static void TestKilledReader(fake::Layer& l, pox::SharedMapping& map, IDXGIAdapter* adapter, bool d3d12) {
+    printf("-- a reader killed during the game (%s)\n", d3d12 ? "D3D12" : "D3D11");
+    SetEnvironmentVariableW(L"POX_LAYER_PUBLISH_AT_ONCE", nullptr);
+    constexpr int kImages = 4;
+    const auto shade = [](int image) { return static_cast<uint8_t>(40 + 50 * image); };
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    CHECK(SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx)));
+
+    // The swapchain's images, each its own shade, so a published picture says which frame it is from.
+    ComPtr<ID3D11Texture2D> images11[kImages];
+    ComPtr<ID3D12Resource> images12[kImages];
+    ComPtr<ID3D12Device> device12;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12DescriptorHeap> heapRtv;
+    fake::rt.images.clear();
+    if (d3d12) {
+        CHECK(SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device12))));
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        CHECK(SUCCEEDED(device12->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
+        CHECK(SUCCEEDED(device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))));
+        CHECK(SUCCEEDED(device12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))));
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = kImages;
+        CHECK(SUCCEEDED(device12->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heapRtv))));
+    }
+    for (int i = 0; i < kImages; ++i) {
+        const float colour[4] = {shade(i) / 255.0f, 0, 0, 1};
+        if (d3d12) {
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = rd.Height = 64;
+            rd.DepthOrArraySize = rd.MipLevels = 1;
+            rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            rd.SampleDesc.Count = 1;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            CHECK(SUCCEEDED(device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&images12[i]))));
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv = heapRtv->GetCPUDescriptorHandleForHeapStart();
+            rtv.ptr += static_cast<SIZE_T>(i) * device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            device12->CreateRenderTargetView(images12[i].Get(), nullptr, rtv);
+            list->ClearRenderTargetView(rtv, colour, 0, nullptr);
+            fake::rt.images.push_back(images12[i].Get());
+        } else {
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width = d.Height = 64;
+            d.MipLevels = d.ArraySize = 1;
+            d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.SampleDesc.Count = 1;
+            d.BindFlags = D3D11_BIND_RENDER_TARGET;
+            ComPtr<ID3D11RenderTargetView> rtv;
+            CHECK(SUCCEEDED(device->CreateTexture2D(&d, nullptr, &images11[i])));
+            CHECK(SUCCEEDED(device->CreateRenderTargetView(images11[i].Get(), nullptr, &rtv)));
+            ctx->ClearRenderTargetView(rtv.Get(), colour);
+            fake::rt.images.push_back(images11[i].Get());
+        }
+    }
+    if (d3d12) {
+        list->Close();
+        ID3D12CommandList* lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+    }
+    ctx->Flush();
+    fake::rt.d3d12 = d3d12;
+    fake::rt.nextImage = 0;
+
+    XrGraphicsBindingD3D11KHR binding11{XR_TYPE_GRAPHICS_BINDING_D3D11_KHR};
+    binding11.device = device.Get();
+    XrGraphicsBindingD3D12KHR binding12{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
+    binding12.device = device12.Get();
+    binding12.queue = queue.Get();
+    XrSessionCreateInfo sessionInfo{XR_TYPE_SESSION_CREATE_INFO};
+    sessionInfo.next = d3d12 ? static_cast<const void*>(&binding12) : &binding11;
+    XrSession session = XR_NULL_HANDLE;
+    CHECK(XR_SUCCEEDED(l.createSession(fake::kInstance, &sessionInfo, &session)));
+    XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    sc.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sc.width = sc.height = 64;
+    sc.sampleCount = sc.arraySize = sc.mipCount = sc.faceCount = 1;
+    XrSwapchain swapchain = XR_NULL_HANDLE;
+    CHECK(XR_SUCCEEDED(l.createSwapchain(session, &sc, &swapchain)));
+    uint32_t count = 0;
+    XrSwapchainImageD3D11KHR list11[kImages];
+    XrSwapchainImageD3D12KHR list12[kImages];
+    for (auto& i : list11) i = {XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR};
+    for (auto& i : list12) i = {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR};
+    l.enumerate(swapchain, kImages, &count, d3d12 ? reinterpret_cast<XrSwapchainImageBaseHeader*>(list12) : reinterpret_cast<XrSwapchainImageBaseHeader*>(list11));
+
+    pox::SharedHeader* h = map.header();
+    pox::CaptureReader reader;
+    CHECK(reader.Init(device.Get(), adapter));
+    const XrRect2Di full{{0, 0}, {64, 64}};
+    const XrRect2Di rects[2] = {full, full};
+    const uint32_t arrays[2] = {0, 0};
+    Submit submit{l, swapchain};
+    int sent = 0;
+    // Sends frames, turned one degree more each, and counts the read ones whose picture isn't their pose's.
+    const auto run = [&](int frames, int* read, int* wrong, int* mostBehind) {
+        *read = *wrong = *mostBehind = 0;
+        for (int n = 0; n < frames; ++n, ++sent) {
+            Heartbeat(h, 0);
+            const XrPosef pose = MakePose(pox::FromAxisAngle(0, 1, 0, pox::Radians(static_cast<float>(sent))));
+            const XrPosef poses[2] = {pose, pose};
+            CHECK(XR_SUCCEEDED(submit.Frame(poses, rects, arrays, sent + 1)));
+            pox::CaptureReader::Frame f{};
+            if (!reader.Next(h, &f)) continue;
+            ++*read;
+            const int frame = static_cast<int>(std::lround(2.0f * std::asin(f.info.orientation[1]) * 180.0f / pox::kPi));
+            const auto px = ReadBack(device.Get(), ctx.Get(), f.texture);
+            if (px.empty() || std::abs(px[0].r - shade(frame % kImages)) > 2) ++*wrong;
+            *mostBehind = std::max(*mostBehind, sent - frame);
+        }
+    };
+    int read = 0, wrong = 0, behind = 0;
+    run(8, &read, &wrong, &behind);
+    printf("   before: %d of 8 read, %d wrong, at most %d behind\n", read, wrong, behind);
+    CHECK(read == 8 && wrong == 0 && behind == 0);
+
+    const LONG first = h->generation;
+    CHECK(KillAReader(first));
+    run(8, &read, &wrong, &behind);
+    printf("   after a kill: generation %ld -> %ld, %d of 8 read, %d wrong, at most %d behind\n", first, h->generation, read, wrong, behind);
+    CHECK(h->generation == first + 1);  // made anew once
+    CHECK(read == 8 && wrong == 0 && behind == 0);
+
+    // Killed again right away, the layer waits a second before it makes new textures, as an older layer would wait
+    // forever. Meanwhile the reader takes frames old enough to be finished.
+    const LONG second = h->generation;
+    CHECK(KillAReader(second));
+    // The kill itself takes a while; the layer's second may be over, and then this can't be checked.
+    run(8, &read, &wrong, &behind);
+    printf("   after another: generation %ld -> %ld, %d of 8 read, %d wrong, at most %d behind\n", second, h->generation, read, wrong, behind);
+    CHECK(read >= 6 && wrong == 0 && behind <= 3);
+    Sleep(static_cast<DWORD>(pox::kRemakeIntervalMs));
+    run(8, &read, &wrong, &behind);
+    printf("   a second later: generation %ld, %d of 8 read, %d wrong, at most %d behind\n", h->generation, read, wrong, behind);
+    CHECK(h->generation == second + 1 && read == 8 && wrong == 0 && behind == 0);
+
+    InterlockedExchange64(&h->viewerTickMs, 0);
+    l.destroySwapchain(swapchain);
+    l.destroySession(session);
+    SetEnvironmentVariableW(L"POX_LAYER_PUBLISH_AT_ONCE", L"1");
+}
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);  // so a crash still shows how far the tests got
+    if (argc == 4 && std::wcscmp(argv[1], L"--hold-fence") == 0) return HoldFenceAndDie(static_cast<DWORD>(_wtoi(argv[2])), _wtoi(argv[3]));
     if (argc < 2) {
         puts("usage: test_e2e <pox_layer.dll>");
         return 2;
@@ -1555,6 +1897,8 @@ int wmain(int argc, wchar_t** argv) {
 
     TestD3D11(layer, map, adapter.Get());
     TestReleaseCopy(layer, map, adapter.Get());
+    TestKilledReader(layer, map, adapter.Get(), false);
+    TestKilledReader(layer, map, adapter.Get(), true);
     TestD3D12(layer, map, adapter.Get());
     // Again the default way, each image copied as the game releases it: one per frame, both eyes side by side included.
     SetEnvironmentVariableW(L"POX_LAYER_PUBLISH_AT_ONCE", nullptr);
@@ -1567,6 +1911,8 @@ int wmain(int argc, wchar_t** argv) {
     TestBothEyesWarp(adapter.Get());
     TestDarkEdgeAtJoin(adapter.Get());
     TestMaskFill(adapter.Get());
+    TestNoLinesInFill(adapter.Get());
+    TestGlowAtJoin(adapter.Get());
     TestBlackShadows(adapter.Get());
     TestSettingsCarryOver();
     TestGameProfiles();

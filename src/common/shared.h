@@ -17,6 +17,12 @@ inline constexpr uint32_t kMagic = 0x31584F50;  // "POX1"
 inline constexpr uint32_t kVersion = 2;
 inline constexpr uint32_t kSlots = 4;
 inline constexpr uint64_t kViewerTimeoutMs = 2000;
+// What a shared fence reads, for good, once a program that had it open was killed rather than closed (Windows sets it so
+// nothing waits forever). Every wait on it then returns at once, so the viewer would read each slot before the new
+// picture is in it: the picture of kSlots frames ago under the new pose, which looks like no stabilizing at all. The
+// producer makes new textures and a new fence when it sees this; until then CaptureReader reads older slots.
+inline constexpr uint64_t kFenceStuck = UINT64_MAX;
+inline constexpr uint64_t kRemakeIntervalMs = 1000;  // so a fence that gets stuck again at once isn't remade every frame
 inline constexpr wchar_t kMappingName[] = L"Local\\PoxVrTools.Capture.v2";
 inline constexpr wchar_t kFrameEventName[] = L"Local\\PoxVrTools.Frame.v2";
 

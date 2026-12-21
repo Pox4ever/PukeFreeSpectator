@@ -29,8 +29,8 @@ public static class U {
 }
 "@
 [U]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
-$env:POX_VIEWER_TEST_DIR = $Settings; $env:POX_CAPTURE_TEST_SUFFIX = '.paneltest'; $env:POX_VIEWER_TEST_CAPTURABLE_PANEL = '1'
-$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom') { $cmd[$n] = $i; $i++ }
+$env:POX_VIEWER_TEST_DIR = $Settings; $env:POX_CAPTURE_TEST_SUFFIX = '.paneltest';
+$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur') { $cmd[$n] = $i; $i++ }
 $script:fail = 0
 $checkProfiles = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'test_profiles.ps1'
 function Win($class) { $h = [IntPtr]::Zero; while (($h = [U]::FindWindowExW([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) { $q = 0; [U]::GetWindowThreadProcessId($h, [ref]$q) | Out-Null; if ($q -eq $script:p.Id) { return $h } } }
@@ -42,7 +42,7 @@ function Key($k) { [U]::PostMessageW($script:panel, 0x100, [IntPtr]$k, 0) | Out-
 function Shot($name) { Start-Sleep -Milliseconds 450; $r = New-Object U+R; [U]::GetWindowRect($script:panel, [ref]$r) | Out-Null; $b = New-Object Drawing.Bitmap ($r.r - $r.l), ($r.b - $r.t); $g = [Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc(); [U]::PrintWindow($script:panel, $dc, 2) | Out-Null; $g.ReleaseHdc($dc); $b.Save("$Dir\$name.png", 'Png'); "  $name $($b.Width)x$($b.Height)" }
 function Ini($k) { $m = Select-String -Path "$Settings\viewer.ini" -Pattern "^$k=(.*)$"; if ($m) { $m.Matches[0].Groups[1].Value } }
 function Check($what, $ok) { if (-not $ok) { "FAIL $what"; $script:fail++ } }
-$names = @{ BothEyes='bothEyes'; AlignSeam='alignSeam'; UndoVignette='undoVignette'; Upright='keepUpright'; Symmetric='symmetric'; Gamma='gammaFix'; FillEdges='fillEdges'; Compositor='compositorCapture'; ShowOverlays='showOverlays'; MirrorFallback='useMirror'; StartWithSteamVR='startWithSteamVR' }
+$names = @{ BothEyes='bothEyes'; AlignSeam='alignSeam'; UndoVignette='undoVignette'; MatchBlur='matchBlur'; Upright='keepUpright'; Symmetric='symmetric'; Gamma='gammaFix'; FillEdges='fillEdges'; Compositor='compositorCapture'; ShowOverlays='showOverlays'; MirrorFallback='useMirror'; StartWithSteamVR='startWithSteamVR' }
 
 Remove-Item "$Settings\*" -Recurse -Force -ErrorAction SilentlyContinue
 "-- every switch, one by one"
@@ -90,6 +90,8 @@ foreach ($s in @(@(2, '1920x1080'), @(2, '1920x1080'), @(2, '1920x1080'), @(1, '
   Click 'OutputSize' $s[0] | Out-Null; Start-Sleep -Milliseconds 300; $got = ClientSize
   Check "output size $($s[0]): window $got, want $($s[1]) (or smaller of that shape on a small screen)" ($got -eq $s[1])
 }
+Click 'OutputSize' 2 | Out-Null; Stop-It; Start-It; $got = ClientSize
+Check "opened again with 1080p chosen: window $got, want 1920x1080" ($got -eq '1920x1080')
 Stop-It
 "-- focus ring, small screen with scrolling, live source"
 Start-It; Click 'Preset' 5 | Out-Null; Key 0x09; Key 0x09; Shot 'focus'; Stop-It
@@ -125,7 +127,7 @@ Click 'Gamma' | Out-Null; Start-Sleep -Milliseconds 800
 Check "change kept for the game, and only that: gamma '$(Own gammaFix)', preset '$(Own presetName)'" ((Own 'gammaFix') -eq '1' -and -not (Own 'presetName'))
 Click 'CopyGame' | Out-Null; New-Item -ItemType Directory -Force "$Settings\copied" | Out-Null
 Copy-Item "$Settings\clipboard.txt" "$Settings\copied\Fake Game.ini"; Shot 'game_copied'
-$copied = @(Get-Content "$Settings\clipboard.txt"); Check "every setting is copied" (-not ('presetName', 'symmetric', 'bothEyes', 'alignSeam', 'undoVignette', 'fillEdges', 'gammaFix', 'keepUpright' | Where-Object { -not ($copied -like "$_=*") }))
+$copied = @(Get-Content "$Settings\clipboard.txt"); Check "every setting is copied" (-not ('presetName', 'symmetric', 'bothEyes', 'alignSeam', 'undoVignette', 'matchBlur', 'fillEdges', 'gammaFix', 'keepUpright' | Where-Object { -not ($copied -like "$_=*") }))
 Check 'the copied text passes the check for profiles' (-not (& $checkProfiles -Dir "$Settings\copied" | Select-String 'FAIL'))
 $text = "look:`n" + [IO.File]::ReadAllText("$Settings\clipboard.txt").Replace('presetName=Mild', 'presetName=Narrow')
 [IO.File]::WriteAllText("$Settings\clipboard.txt", $text); Click 'PasteGame' | Out-Null

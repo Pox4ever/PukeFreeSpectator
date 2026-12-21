@@ -1,6 +1,9 @@
 // Measures how well captured frames line up with their poses in a real game, from either capture route.
 // It records the picture's motion between frames next to each frame's pose, for later analysis.
-// Usage: capture_probe <output.csv> [seconds]. Close the viewer first. Starts when it sees the head moving.
+// Usage: capture_probe <output.csv> [seconds] [--passive]. Starts when it sees the head moving.
+// Close the viewer first, or pass --passive: it then only reads along with an open viewer, writing nothing to the shared
+// memory. The s1-s4 columns compare each picture with the ones 1 to 4 frames earlier (0 = the very same picture): while
+// the head moves, a 0 at s2 or s3 is a swapchain image copied before the game had drawn it anew.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -13,6 +16,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
+#include <memory>
 #include <vector>
 
 #include "../src/common/shared.h"
@@ -105,7 +110,8 @@ float Median(std::vector<float> v) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2) return 2;
-    const double seconds = argc > 2 ? _wtof(argv[2]) : 20.0;
+    const double seconds = argc > 2 && _wtof(argv[2]) > 0 ? _wtof(argv[2]) : 20.0;
+    const bool passive = argc > 2 && std::wcscmp(argv[argc - 1], L"--passive") == 0;
     setvbuf(stdout, nullptr, _IONBF, 0);
 
     pox::SharedMapping map;
@@ -114,10 +120,10 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     pox::SharedHeader* h = map.header();
-    InterlockedExchange(&h->requestedEye, 0);
+    if (!passive) InterlockedExchange(&h->requestedEye, 0);
     const uint64_t deadline = GetTickCount64() + 180000;
     while (h->latestSeq == 0 || h->generation == 0) {
-        InterlockedExchange64(&h->viewerTickMs, static_cast<LONG64>(GetTickCount64()));
+        if (!passive) InterlockedExchange64(&h->viewerTickMs, static_cast<LONG64>(GetTickCount64()));
         if (GetTickCount64() > deadline) {
             puts("no frames: no game is being captured");
             return 1;
@@ -156,11 +162,14 @@ int wmain(int argc, wchar_t** argv) {
     // empty if it couldn't tell.
     fputs("t,seq,ok,dx,dy,score,qx,qy,qz,qw,tl,tr,tu,td,pid,px,py,pz,tiles,mdx,mdy", csv);
     for (int i = 0; i < kTilesX * kTilesY; ++i) fprintf(csv, ",r%dx,r%dy", i, i);
-    fputs("\n", csv);
+    fputs(",s1,s2,s3,s4\n", csv);
 
     puts("waiting for head movement...");
     std::vector<uint8_t> prev(kGW * kGH), gray(kGW * kGH);
     bool havePrev = false, started = false;
+    const auto snapshot = std::make_unique<pox::SharedHeader>();
+    std::vector<uint8_t> earlier[4];  // the pictures 1 to 4 sequence numbers back
+    LONG64 earlierSeq[4] = {};
     pox::Quat lastQ{};
     LARGE_INTEGER freq, c0, c;
     QueryPerformanceFrequency(&freq);
@@ -168,10 +177,15 @@ int wmain(int argc, wchar_t** argv) {
     double startT = 0;
     int frames = 0;
     for (;;) {
-        InterlockedExchange64(&h->viewerTickMs, static_cast<LONG64>(GetTickCount64()));
-        WaitForSingleObject(map.event(), 20);
+        if (!passive) InterlockedExchange64(&h->viewerTickMs, static_cast<LONG64>(GetTickCount64()));
+        // Passive: the event would be taken from the viewer, and claiming a slot would undo the viewer's claim, so poll,
+        // and read through a copy of the header. If the slot was written over meanwhile, drop the frame.
+        if (passive) Sleep(1);
+        else WaitForSingleObject(map.event(), 20);
         pox::CaptureReader::Frame frame{};
-        if (!reader.Next(h, &frame)) {
+        if (passive) std::memcpy(snapshot.get(), h, sizeof(*h));
+        const LONG64 seq = passive ? snapshot->latestSeq : h->latestSeq;
+        if (!reader.Next(passive ? snapshot.get() : h, &frame) || (passive && h->latestSeq >= seq + pox::kSlots - 1)) {
             if (GetTickCount64() > deadline && !started) break;
             continue;
         }
@@ -223,16 +237,24 @@ int wmain(int argc, wchar_t** argv) {
                     }
                 }
         }
+        double same[4] = {-1, -1, -1, -1};
+        for (int k = 0; k < 4; ++k) {
+            const LONG64 back = seq - earlierSeq[k];
+            if (!earlier[k].empty() && back >= 1 && back <= 4) same[back - 1] = Sad(gray, earlier[k], 0, 0);
+        }
+        earlier[seq % 4] = gray;
+        earlierSeq[seq % 4] = seq;
         prev.swap(gray);
         havePrev = true;
         const float mdx = xs.empty() ? dx : Median(xs), mdy = ys.empty() ? dy : Median(ys);
         fprintf(csv, "%.6f,%lld,%d,%.3f,%.3f,%.2f,%.6f,%.6f,%.6f,%.6f,%.4f,%.4f,%.4f,%.4f,%lu,%.5f,%.5f,%.5f,%zu,%.3f,%.3f", t - startT,
-                static_cast<long long>(h->latestSeq), ok ? 1 : 0, dx, dy, score, q.x, q.y, q.z, q.w, f.tanLeft, f.tanRight, f.tanUp, f.tanDown, h->producerPid,
+                static_cast<long long>(seq), ok ? 1 : 0, dx, dy, score, q.x, q.y, q.z, q.w, f.tanLeft, f.tanRight, f.tanUp, f.tanDown, h->producerPid,
                 f.position[0], f.position[1], f.position[2], xs.size(), mdx, mdy);
         for (int i = 0; i < kTilesX * kTilesY; ++i) {
             if (tok[i]) fprintf(csv, ",%.3f,%.3f", tdx[i], tdy[i]);
             else fputs(",,", csv);
         }
+        for (double v : same) v < 0 ? fputs(",", csv) : fprintf(csv, ",%.3f", v);
         fputs("\n", csv);
         if (t - startT > seconds) break;
     }
