@@ -30,6 +30,20 @@ Tested against OBS 32.2.2 with `fake_game` feeding the real viewer: hooked in 6 
 for a 60-second run, recovered after a window resize, and delivered 1920x1080 from a 1280x720 window. The user confirmed
 it stays live in a real VR game (2026-11-05).
 
+### See-through while waiting for a game
+
+Without a game, the viewer's window is see-through instead of black, so OBS shows the sources below it (2026-12-22). The
+main window has no surface of its own (`WS_EX_NOREDIRECTIONBITMAP`); the picture is in a child window (`PoxVrPicture`)
+that's hidden while there's nothing to show (`ShowNothing`). Releasing the swap chain instead doesn't work: Windows keeps
+showing its last frame as opaque. Drawing during a game is unchanged.
+
+Checked with Windows.Graphics.Capture, which OBS's Window Capture uses: alpha 0 before, between and after games, 255
+during them, also after a resize. OBS blends by that alpha (`winrt-capture.cpp`). In fullscreen it stays black, since an
+invisible window over the whole screen would swallow clicks. For Game Capture the last frame is cleared with alpha 0,
+which needs its "Allow Transparency"; that's not tried in OBS.
+
+A game that sends nothing for a second, as in a long loading screen, counts as waiting. That used to be black.
+
 ### Why Game Capture used to freeze
 
 RivaTuner Statistics Server (RTSS, installed with MSI Afterburner) loads `RTSSHooks64.dll` into every program and patches

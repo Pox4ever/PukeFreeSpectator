@@ -53,7 +53,10 @@ and how many you changed; "Reset" puts them back. What's on the panel's "App" ta
 size, is the same for every game. "Copy" puts a game's settings on the clipboard as text, to send to someone else;
 to use settings you got, copy their text and press "Paste".
 
-OBS: add a "Window Capture" (or "Game Capture") of the PukeFreeSpectator window.
+OBS: add a "Window Capture" of the PukeFreeSpectator window, with capture method "Windows 10 (1903 and up)".
+While no game is running, the window is see-through, on your screen and in OBS: put a picture or a "be right back" scene
+below it in OBS's source list, and that shows instead. In fullscreen the window stays black.
+"Game Capture" works too; there, tick "Allow Transparency" for the same effect.
 
 
 Games with anti-cheat

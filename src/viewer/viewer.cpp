@@ -218,14 +218,23 @@ public:
         wc.hInstance = instance;
         wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));  // viewer.rc
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
         wc.lpszClassName = L"PoxVrViewer";
         RegisterClassW(&wc);
+        WNDCLASSW pc{};
+        pc.lpfnWndProc = &Viewer::PictureProc;
+        pc.hInstance = instance;
+        pc.lpszClassName = L"PoxVrPicture";
+        RegisterClassW(&pc);
         RECT r{0, 0, 1280, 720};
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-        hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"PukeFreeSpectator", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+        // Without a surface of its own the window is see-through wherever nothing is drawn. The picture is in a child
+        // window, hidden while waiting for a game, so that OBS's Window Capture shows what's below it instead of black.
+        // Releasing the swap chain wouldn't do: Windows keeps showing its last frame.
+        hwnd_ = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, L"PukeFreeSpectator", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                 r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, this);
         if (!hwnd_) return false;
+        picture_ = CreateWindowExW(0, pc.lpszClassName, L"", WS_CHILD, 0, 0, 1280, 720, hwnd_, nullptr, instance, nullptr);
+        if (!picture_) return false;
         if (const OutputSize& out = kOutputSizes[settings.outputSize]; out.width) SizeWindowToOutput(out);  // as it was left last time
         ShowWindow(hwnd_, SW_SHOW);
         wchar_t logPath[MAX_PATH] = {};
@@ -314,6 +323,9 @@ private:
         const bool running = pox::FindProcess(L"vrserver.exe") != 0;
         if (steamvr_.Connected()) steamvr_.KeepUp();
         else if (running) steamvr_.TryConnect();
+        // Only the capture driver needs it. An OpenXR game's own layer sees the game's image either way.
+        const bool fromGame = source_ == Source::Layer && producer_ == pox::Producer::Game;
+        steamvr_.KeepLayersApart(!settings.showOverlays && !fromGame && pox::CaptureDriverActive());
         sawSteamVR_ = sawSteamVR_ || steamvr_.Connected();
         if (launchedBySteamVR_ && (steamvr_.TakeQuit() || (sawSteamVR_ && !running))) {
             DestroyWindow(hwnd_);
@@ -812,13 +824,14 @@ private:
         sc.BufferCount = 2;
         sc.Scaling = DXGI_SCALING_STRETCH;
         sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        if (FAILED(factory->CreateSwapChainForHwnd(device_.Get(), hwnd_, &sc, nullptr, nullptr, &swapChain_))) return false;
+        if (FAILED(factory->CreateSwapChainForHwnd(device_.Get(), picture_, &sc, nullptr, nullptr, &swapChain_))) return false;
         rtssGuard_.Watch(swapChain_.Get());
         rtssGuard_.Tick();
         factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
         if (!reader_.Init(device_.Get(), adapter.Get()) || !renderer_.Init(device_.Get())) return false;
         luid_ = luid;
         needResize_ = true;
+        cleared_ = false;
         return true;
     }
 
@@ -847,6 +860,32 @@ private:
         if (FAILED(device_->CreateRenderTargetView(back.Get(), &rv, &rtvRaw_))) return false;
         needResize_ = false;
         return true;
+    }
+
+    // Nothing to show: the window goes see-through. In fullscreen it's black instead, since an invisible window over
+    // the whole screen would only swallow clicks.
+    void ShowNothing() {
+        SetSource(Source::None);
+        if (fullscreen_ && !device_) {
+            ComPtr<IDXGIFactory1> factory;
+            ComPtr<IDXGIAdapter1> adapter;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapters1(0, &adapter)) && SUCCEEDED(adapter->GetDesc1(&desc)))
+                EnsureDevice(desc.AdapterLuid);
+        }
+        // No alpha either: that's what OBS's Game Capture goes by, with "Allow Transparency" on.
+        if (!cleared_ && device_ && swapChain_ && EnsureTarget()) {
+            const float nothing[4] = {};
+            context_->ClearRenderTargetView(rtvRaw_.Get(), nothing);
+            swapChain_->Present(1, 0);
+            cleared_ = true;
+        }
+        ShowPicture(fullscreen_);
+    }
+    void ShowPicture(bool show) {
+        if (show == pictureShown_) return;
+        pictureShown_ = show;
+        ShowWindow(picture_, show ? SW_SHOWNA : SW_HIDE);
     }
 
     void SetSource(Source s) {
@@ -886,17 +925,11 @@ private:
             if (!settings.showOverlays && !settings.mirrorFallback) {
                 // Never show SteamVR's own view: let go of it and clear the picture.
                 steamvr_.DropMirror();
-                SetSource(Source::None);
-                if (!cleared_ && device_ && EnsureTarget()) {
-                    const float black[4] = {0, 0, 0, 1};
-                    context_->ClearRenderTargetView(rtvRaw_.Get(), black);
-                    swapChain_->Present(1, 0);
-                    cleared_ = true;
-                }
+                ShowNothing();
                 return;
             }
             if (!steamvr_.TryConnect()) {
-                SetSource(Source::None);
+                ShowNothing();
                 return;
             }
             LUID luid{};
@@ -905,7 +938,7 @@ private:
             if (!steamvr_.Connected() && !steamvr_.TryConnect()) return;  // a device change reconnects
             pox::SteamVrSource::Frame frame{};
             if (!steamvr_.Next(device_.Get(), context_.Get(), settings.eye, settings.bothEyes, settings.poseMode, &frame)) {
-                if (!steamvr_.Connected()) SetSource(Source::None);
+                if (!steamvr_.Connected()) ShowNothing();
                 return;
             }
             SetSource(Source::Mirror);
@@ -980,6 +1013,7 @@ private:
 
         ID3D11RenderTargetView* rtv = settings.gammaFix ? rtvRaw_.Get() : rtvSrgb_.Get();
         renderer_.Render(context_.Get(), rtv, width_, height_, main, outputFov, settings.fillEdges, otherSrv ? &second : nullptr);
+        ShowPicture(true);
         swapChain_->Present(1, 0);
     }
 
@@ -1059,13 +1093,20 @@ private:
         }
     }
 
+    // The mouse is the main window's business.
+    static LRESULT CALLBACK PictureProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        return msg == WM_NCHITTEST ? HTTRANSPARENT : DefWindowProcW(hwnd, msg, wp, lp);
+    }
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE)
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
         auto* self = reinterpret_cast<Viewer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         switch (msg) {
             case WM_SIZE:
-                if (self) self->needResize_ = true;
+                if (self) {
+                    self->needResize_ = true;
+                    if (wp != SIZE_MINIMIZED) SetWindowPos(self->picture_, nullptr, 0, 0, LOWORD(lp), HIWORD(lp), SWP_NOZORDER | SWP_NOACTIVATE);
+                }
                 return 0;
             case WM_SIZING:
                 if (self) self->KeepOutputShape(wp, reinterpret_cast<RECT*>(lp));
@@ -1101,7 +1142,8 @@ private:
     DWORD compositorPid_ = 0;
     uint64_t lastCompositorCheckMs_ = 0;
     bool cleared_ = false;
-    HWND hwnd_ = nullptr;
+    HWND hwnd_ = nullptr, picture_ = nullptr;  // the window, and the picture in it
+    bool pictureShown_ = false;
     bool running_ = true;
     bool fullscreen_ = false;
     bool needResize_ = true;

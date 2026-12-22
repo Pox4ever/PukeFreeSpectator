@@ -145,7 +145,8 @@ public:
             ++stats.noViewer;
             return;
         }
-        // With one layer, SteamVR has composited everything (a menu, the dashboard, loading), overlays included.
+        // With one layer, SteamVR has composited everything (a menu, the dashboard, loading), overlays included. It also
+        // does so when no overlay is visible at all, which the viewer prevents (KeepLayersApart in steamvr_source.h).
         if (count < 2 || !layers || !Readable(layers, sizeof(void*) * count) || !layers[0] || !Readable(layers[0], kLayerSize)) {
             ++stats.noGame;
             return;

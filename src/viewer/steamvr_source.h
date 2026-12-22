@@ -49,6 +49,7 @@ public:
         system_ = static_cast<vr::IVRSystem*>(getInterface_(vr::IVRSystem_Version, &error));
         compositor_ = static_cast<vr::IVRCompositor*>(getInterface_(vr::IVRCompositor_Version, &error));
         applications_ = static_cast<vr::IVRApplications*>(getInterface_(vr::IVRApplications_Version, &error));
+        overlays_ = static_cast<vr::IVROverlay*>(getInterface_(vr::IVROverlay_Version, &error));
         if (!system_ || !compositor_) {
             Shutdown();
             return false;
@@ -64,6 +65,27 @@ public:
     // Answers SteamVR's events while connected, such as its request to quit.
     void KeepUp() {
         if (system_) PumpEvents();
+    }
+    // SteamVR gives the headset driver the game's own image only while some overlay is visible, with the overlays in a
+    // second layer. With none, it draws everything into one image, and the capture driver, which can't tell that from one
+    // with a menu in it, sends nothing (measured in Into the Radius: 0 or 90 frames a second, following this overlay).
+    // So this shows an overlay of our own: 1 cm, and fully transparent.
+    void KeepLayersApart(bool on) {
+        if (!system_ || !overlays_) return;
+        if (on && overlay_ == vr::k_ulOverlayHandleInvalid) {
+            if (overlays_->CreateOverlay("pukefreespectator.layers", "PukeFreeSpectator (invisible)", &overlay_) != vr::VROverlayError_None) {
+                overlay_ = vr::k_ulOverlayHandleInvalid;
+                return;
+            }
+            uint8_t clear[16 * 16 * 4] = {};
+            const vr::HmdMatrix34_t ahead{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, -2}}};
+            overlays_->SetOverlayRaw(overlay_, clear, 16, 16, 4);
+            overlays_->SetOverlayWidthInMeters(overlay_, 0.01f);
+            overlays_->SetOverlayTransformTrackedDeviceRelative(overlay_, vr::k_unTrackedDeviceIndex_Hmd, &ahead);
+            overlayShown_ = false;
+        }
+        if (overlay_ == vr::k_ulOverlayHandleInvalid || on == overlayShown_) return;
+        if ((on ? overlays_->ShowOverlay(overlay_) : overlays_->HideOverlay(overlay_)) == vr::VROverlayError_None) overlayShown_ = on;
     }
     // Lets go of the mirror's textures, but stays connected.
     void DropMirror() {
@@ -206,6 +228,9 @@ public:
         system_ = nullptr;
         compositor_ = nullptr;
         applications_ = nullptr;
+        overlays_ = nullptr;  // SteamVR removes our overlay along with the connection
+        overlay_ = vr::k_ulOverlayHandleInvalid;
+        overlayShown_ = false;
     }
 
 private:
@@ -355,6 +380,9 @@ private:
     vr::IVRSystem* system_ = nullptr;
     vr::IVRCompositor* compositor_ = nullptr;
     vr::IVRApplications* applications_ = nullptr;
+    vr::IVROverlay* overlays_ = nullptr;
+    vr::VROverlayHandle_t overlay_ = vr::k_ulOverlayHandleInvalid;
+    bool overlayShown_ = false;
     int connections_ = 0;
     bool quit_ = false;
     Mirror mirrors_[2];

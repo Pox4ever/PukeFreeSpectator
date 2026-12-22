@@ -42,7 +42,8 @@ a preset and adjusted with the sliders.*
 
 1. Install (see below) and start PukeFreeSpectator.
 2. Start SteamVR and a game.
-3. In OBS, add a Window Capture of the PukeFreeSpectator window.
+3. In OBS, add a Window Capture of the PukeFreeSpectator window, with the capture method "Windows 10 (1903 and up)".
+   While no game is running it's see-through, so whatever is below it in OBS shows.
 
 The panel's "View" tab is about the picture and can differ per game; "App" is the same for all games. Hold the mouse over
 a setting to see what it does and what to pick. The panel can be resized, and scrolls if it's too small.

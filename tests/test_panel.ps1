@@ -25,6 +25,7 @@ public static class U {
   [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageW")] public static extern IntPtr SendText(IntPtr h, uint m, IntPtr w, string l);
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   public struct R { public int l, t, r, b; }
   public struct P { public int x, y; }
 }
@@ -143,14 +144,17 @@ Start-It; $got = PanelSize; Check "opened at the same size: $($got.r)x$($got.b)"
 Resize $got.r 5000; $got = PanelSize; Check "no taller than what's in it: $($got.b), was $($full.b)" ($got.b -eq $full.b)
 Resize 50 50; $got = PanelSize; Check "nor smaller than usable: $($got.r)x$($got.b)" ([Math]::Abs($got.r - $full.r) -le 1 -and $got.b -ge 200)
 Stop-It; Remove-Item "$Settings\viewer.ini"
-"-- live source"
-Remove-Item "$Settings\viewer.ini"
+"-- live source; the picture is hidden while there's no game, so that OBS shows what's below it"
+function Picture-Shown { [U]::IsWindowVisible([U]::FindWindowExW($script:main, [IntPtr]::Zero, 'PoxVrPicture', [NullString]::Value)) }
+Remove-Item "$Settings\viewer.ini" -ErrorAction SilentlyContinue
 $b = Split-Path $Exe
+Start-It; Check 'no picture while waiting' (-not (Picture-Shown)); Stop-It
 $g = Start-Process "$b\fake_game.exe" -ArgumentList "`"$b\pox_layer.dll`" 14" -PassThru -WindowStyle Hidden
 Start-It; Start-Sleep -Seconds 4; Shot 'live'
 $t = New-Object Text.StringBuilder 200; "  main title: " + (Get-Process -Id $script:p.Id).MainWindowTitle
 $m = $script:panel; $script:panel = $script:main; Shot 'main'; $script:panel = $m
-Stop-It; if (-not $g.HasExited) { $g.Kill() }
+Check 'picture shown during a game' (Picture-Shown)
+if (-not $g.HasExited) { $g.Kill() }; Start-Sleep -Milliseconds 1800; Check 'and hidden after it' (-not (Picture-Shown)); Stop-It
 "-- a game's own settings: ready-made, changed, switched off, and for a game without any"
 function Own($k) { $f = "$Settings\profiles\fake_game.ini"; if (Test-Path $f) { $m = Select-String -Path $f -Pattern "^$k=(.*)$"; if ($m) { $m.Matches[0].Groups[1].Value } } }
 function Start-Game { $script:g = Start-Process "$b\fake_game.exe" -ArgumentList "`"$b\pox_layer.dll`" 60" -PassThru -WindowStyle Hidden; Start-Sleep -Seconds 4 }

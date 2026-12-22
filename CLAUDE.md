@@ -180,6 +180,11 @@ light band.
   at all until the game restarts. The installer used to do this. Now every source makes new textures when it sees it
   (`kFenceStuck`), the reader takes the oldest frame meanwhile (which also covers an older layer in a running game), and
   the installers ask the viewer to close first. `layer.log` says "a program reading the frames was killed".
+- **SteamVR hands the capture driver the game's own image only while some overlay is visible.** With none it flattens
+  everything into one layer, which the driver skips, so the title flickered between `(driver)` and "waiting for a game"
+  in Into the Radius (2026-12-22). The viewer now keeps a transparent 1 cm overlay up while the driver is hooked in
+  (`KeepLayersApart`). With the dashboard open there's still one layer, and nothing is sent. `capture_driver.log` counts
+  these frames as "without a game layer".
 - **RTSS** (RivaTuner) patches DXGI Present in every program and can freeze OBS Game Capture of the viewer.
   `src/viewer/rtss_guard.h` undoes it.
 - **The layer copies each image when the game releases it** (`xrReleaseSwapchainImage`), on the game's own queue,

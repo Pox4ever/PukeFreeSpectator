@@ -50,6 +50,12 @@ Live, in Blade & Sorcery (3072 x 3264 per eye, sRGB):
   `ComposeProjection` builds a y-up matrix from bottom − top). Fixed in the DLL, the mirror fallback and
   `fake_openvr_game`; the DLL fix applies from SteamVR's next start. This likely explains part of B&S feeling less
   stable than Into the Radius 2.
+- **One layer whenever no overlay is visible (found 2026-12-22).** Into the Radius showed "waiting for a game" most of the
+  time: in its first 3 minutes (loading included) 14365 frames had one layer and 1495 were copied. Not the headset's standby, the controllers, dropped frames or
+  the dashboard: all stayed the same across a gap. Switching a transparent 1 cm overlay on and off every 4 seconds
+  decided it: 353 to 361 frames per 4 s in all 8 periods with it, 0 in 8 of the 9 without (in the other one, some other
+  overlay was probably visible). It went unnoticed because XSOverlay often shows something. The viewer now keeps such an
+  overlay up. Cost, copying included: about 0.9 ms of GPU time per frame.
 - **Layer count alternates** between one and two layers frame by frame at times (seen while B&S was loading). Only
   two-layer frames are published, so some frames may be skipped then.
 
