@@ -206,4 +206,5 @@ light band.
 - `docs/capture-driver-plan.md`: the driver, how the sources take turns, the jitter and teleport investigations.
 - `docs/oculusmirror-analysis.md`: OculusMirror's algorithm, and how the compositor DLL finds frames ("OpenVR games:
   capture inside the compositor"). Read that section before changing the DLL.
-- `docs/viewer-wishlist.md`: the viewer's features, the join between the eyes, vignettes, and what was parked.
+- `docs/viewer-wishlist.md`: the viewer's features, the join between the eyes, vignettes, what was parked, and where the
+  video memory goes (1.2 GB at 4608x4896 per eye is expected, not a leak).

@@ -222,6 +222,38 @@ Costs and limits: needs both eyes (single-eye capture would keep rotation only).
 the wall right behind it within one tile, so edges of near objects may wobble slightly. Moving the output camera shows a
 little of what the eye didn't see, filled by the existing edge fill.
 
+## 8. Video memory (measured 2026-12-22, not a leak)
+
+Task Manager showed 1.2 GB for the viewer in Into the Radius 2, with both eyes and blur-fill on. That's the render size:
+4608x4896 per eye, so 86 MB per picture. Measured 1173 MB; the pictures add up to 1090:
+
+| What | Pictures | MB |
+| --- | --- | --- |
+| Shared with the game (`kSlots` = 4, two eyes) | 8 | 688 |
+| The reader's own copies (`local_`, `localOther_`) | 2 | 172 |
+| Copies with smaller versions for blurring and lining up (`MipCopy`) | 2 x 4/3 | 229 |
+| Window, Direct3D and driver (the remainder) | | about 80 |
+
+**The shared 688 MB is counted twice.** Windows adds it to both the game and the viewer, but it exists once: a test with
+8 shared pictures of this size showed about 700 MB in each of two programs, while the card's total rose by 736 MB for the
+first and 38 MB for the second. So the viewer itself takes about 480 MB, and everything together about 1.2 GB.
+
+It grows with the render size: about 12.7 pictures plus 80 MB. Calculated for 2016x2240 per eye: about 300 MB. Without
+"Other eye fills the side" the picture part halves.
+
+What could be saved without changing the picture (nothing built yet):
+
+1. **Skip the reader's own copies: 172 MB, and one full copy per eye less per frame.** The viewer draws each picture
+   once, so `MipCopy` can read the shared picture directly. The slot then stays claimed (`viewerReadingSlot`) until the
+   graphics card has made that copy. The own copies stay for when no `MipCopy` is made: one eye without blur-fill, or a
+   format that can't have smaller versions. `capture_probe` and `seam_lab` use the reader too. Do this one first.
+2. **Three shared slots instead of four: another 172 MB.** Riskier: every source and the viewer must agree on it
+   (a new protocol version), and with a stuck fence the reader needs the frame from three frames ago.
+3. **Copy only the strip of the other eye that's shown.** Could save the most, but the mask, darkening and join
+   measurements use more of that picture than is shown. Needs its own investigation.
+
+Not worth doing: capturing at a lower size. That does change the picture.
+
 ### Optional
 
 **Spout2 output:** the viewer would publish its image as a shared GPU texture for a Spout plugin in OBS, which isn't
