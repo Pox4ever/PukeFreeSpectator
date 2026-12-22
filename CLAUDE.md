@@ -48,8 +48,9 @@ player's own are in `%LOCALAPPDATA%\PukeFreeSpectator\profiles` and win, key by 
 viewer.cpp holds the game's values and the general ones wait in `general_`. The game is known from the layer's process, or
 from SteamVR (`GetCurrentSceneFocusProcess`) for the driver, the DLL and the mirror. Only put settings in `profiles/` that
 someone has seen to be better in that game. "Reset" deletes the player's own file, which brings the ready-made values
-back; until then their lines hide any change made to the ready-made profile. The panel's card "For all games" holds
-everything that never differs per game; keep it that way.
+back; until then their lines hide any change made to the ready-made profile. The panel's "View" tab holds
+what can differ per game, "App" what never does; keep it that way. Every setting has a tip with a suggestion (`TipFor` in
+panel.h; `test_panel.ps1` checks that none is missing).
 
 ## Names
 

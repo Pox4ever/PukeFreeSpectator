@@ -44,6 +44,9 @@ a preset and adjusted with the sliders.*
 2. Start SteamVR and a game.
 3. In OBS, add a Window Capture of the PukeFreeSpectator window.
 
+The panel's "View" tab is about the picture and can differ per game; "App" is the same for all games. Hold the mouse over
+a setting to see what it does and what to pick. The panel can be resized, and scrolls if it's too small.
+
 Keys in the viewer: `T` controls panel, `0`-`5` presets (Off, Wide, Narrow, Mild, Strong, Custom), `E` main eye, `D`
 both eyes, `X` general or this game's settings, `S` symmetric view, `B` blur-fill, `G` gamma fix, `U` level horizon.
 The full user guide is [packaging/README.txt](packaging/README.txt).

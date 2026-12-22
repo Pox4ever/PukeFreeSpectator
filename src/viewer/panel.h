@@ -33,13 +33,14 @@ namespace pox {
 enum class PanelCmd {
     None, Preset, EditCopy, DeletePreset, Eye, BothEyes, AlignSeam, UndoVignette, Upright, Symmetric, Gamma, FillEdges,
     Compositor, ShowOverlays, MirrorFallback, OutputSize, Fullscreen, Slider, BackToDefaults, SavePreset, Closed,
-    GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom, MatchBlur, ResetGame,
+    GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom, MatchBlur, ResetGame, Tab, Resized,
 };
 
 struct PanelState {
     struct Choice {
         std::wstring name;
         std::wstring key;  // its shortcut key, if any
+        std::wstring tip, suggestion;
         bool operator==(const Choice&) const = default;
     };
     struct SliderState {
@@ -73,12 +74,19 @@ struct PanelState {
 class ControlPanel {
 public:
     // What was clicked: a choice's index, a switch's new state (0 or 1) or a slider's index and position (0 to 1).
+    // Resized: the width and height to give SetSize the next time.
     using Handler = std::function<void(PanelCmd cmd, int index, float value)>;
 
     ~ControlPanel() {
         if (editFont_) DeleteObject(editFont_);
         if (editBrush_) DeleteObject(editBrush_);
         ReleaseBitmap();
+    }
+
+    // The size the player gave it, in units of 1/96 inch; a height of 0 fits what's in it. Before Create.
+    void SetSize(int width, int height) {
+        if (width) width_ = std::clamp(static_cast<float>(width), kMinWidth, kMaxWidth);
+        wantedHeight_ = height ? std::max(static_cast<float>(height), kMinHeight) : 0;
     }
 
     bool Create(HINSTANCE instance, HWND owner, int maxNameLength, Handler handler) {
@@ -97,8 +105,10 @@ public:
         };
         if (!format(13, DWRITE_FONT_WEIGHT_NORMAL, body_) || !format(13, DWRITE_FONT_WEIGHT_SEMI_BOLD, strong_) ||
             !format(11.5f, DWRITE_FONT_WEIGHT_NORMAL, small_) || !format(12, DWRITE_FONT_WEIGHT_SEMI_BOLD, heading_) ||
-            !format(10.5f, DWRITE_FONT_WEIGHT_NORMAL, keycap_))
+            !format(10.5f, DWRITE_FONT_WEIGHT_NORMAL, keycap_) || !format(12, DWRITE_FONT_WEIGHT_NORMAL, tipFont_))
             return false;
+        tipFont_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        tipFont_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
 
         WNDCLASSW wc{};
         wc.lpfnWndProc = &ControlPanel::Proc;
@@ -128,7 +138,7 @@ public:
             GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mi);
             SetWindowPos(hwnd_, nullptr, o.right + 8, o.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             dpi_ = static_cast<float>(GetDpiForWindow(hwnd_));
-            const int width = OuterSize(Px(kWidth), 0).cx;
+            const int width = OuterSize(Px(width_), 0).cx;
             if (o.right + 8 + width > mi.rcWork.right)
                 SetWindowPos(hwnd_, nullptr, std::max(mi.rcWork.left, mi.rcWork.right - width - 8), std::max(o.top, mi.rcWork.top), 0, 0,
                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -181,10 +191,13 @@ public:
     }
 
 private:
-    static constexpr float kWidth = 344, kMargin = 12, kPad = 12, kGap = 10, kRow = 33, kChip = 31;
-    static constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, kExStyle = WS_EX_DLGMODALFRAME;
-    static constexpr UINT_PTR kSlideTimer = 1;
+    static constexpr float kMinWidth = 344, kMaxWidth = 600, kMinHeight = 200, kMargin = 12, kPad = 12, kGap = 10, kRow = 33, kChip = 31;
+    static constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN, kExStyle = 0;
+    static constexpr UINT_PTR kSlideTimer = 1, kTipTimer = 2;
+    static constexpr UINT kTipDelayMs = 500;
     static constexpr UINT kTestFindItem = WM_APP + 41;  // tests: where is item (cmd | index << 8)? Answers in client pixels.
+    static constexpr UINT kTestShowTip = WM_APP + 42;   // tests: show that item's tip now. 1: it has one, 2: with a suggestion. For
+                                                        // item None: is a tip showing?
     static constexpr UINT32 kBack = 0x121418, kCard = 0x1B1E25, kControl = 0x272B34, kHover = 0x323743, kText = 0xE9EBEF, kMuted = 0x9AA2B0,
                             kFaint = 0x6B7383, kAccent = 0x5FE3A1, kOnAccent = 0x0B2417, kAmber = 0xF2B84B, kDanger = 0xF58A8C;
 
@@ -197,6 +210,65 @@ private:
         ~RealPixels() { SetThreadDpiAwarenessContext(before); }
     };
 
+    using Id = std::pair<PanelCmd, int>;
+
+    // What a setting does, in words that need no other setting explained first, and what to pick.
+    struct Tip {
+        std::wstring what, suggestion;
+    };
+    Tip TipFor(Id id) const {
+        const bool first = id.second == 0;
+        switch (id.first) {
+            case PanelCmd::GameSettings:
+                if (first) return {L"The settings for every game that doesn't have its own.", L"Set these to what you like in most games."};
+                return {L"Settings for this game only. Other games don't notice.", L"Use it when one game needs something different. X swaps between the two, to compare."};
+            case PanelCmd::ResetGame: return {L"Drops your changes for this game: back to its ready-made settings, or to the general ones if it has none.", L""};
+            case PanelCmd::CopyGame: return {L"Copies this game's settings as text, to send to someone.", L""};
+            case PanelCmd::PasteGame: return {L"Uses settings someone sent you. Copy their text first. It says itself which game it's for.", L""};
+            case PanelCmd::Preset:
+                if (id.second >= 0 && id.second < static_cast<int>(state_.presets.size())) return {state_.presets[id.second].tip, state_.presets[id.second].suggestion};
+                return {};
+            case PanelCmd::EditCopy: return {L"Opens this preset's values in Custom, where you can change them. The preset itself stays as it is.", L""};
+            case PanelCmd::StartFrom: return {L"Loads this preset's values into the sliders below.", L""};
+            case PanelCmd::BackToDefaults: return {L"Puts the four sliders back to what they first were, the same as Strong.", L""};
+            case PanelCmd::SavePreset: return {L"Keeps these four sliders as a preset, under the name on the left.", L""};
+            case PanelCmd::Slider:
+                switch (id.second) {
+                    case 0: return {L"How far you can turn your head before the view really follows. Smaller movements hardly show.", L"3\u00B0 to 8\u00B0, as in the presets."};
+                    case 1: return {L"How fast the view drifts after your head during those small movements.", L"0.5% to 3%, as in the presets. At 0 the view stays put until you turn further."};
+                    case 2: return {L"How quickly the view catches up once you turn further than the dead zone.", L"About 50 for fast games, 5 to 15 for calm ones."};
+                    default: return {L"How much is cut off the edges. That's the room the view has to stay still while your head moves.",
+                                     L"Two to three times the dead zone. With less you see more, and the blur-fill shows more often."};
+                }
+            case PanelCmd::Upright: return {L"Keeps the picture straight when you tilt your head sideways.", L"On if tilting bothers your viewers. Off if you lean on purpose, like around corners."};
+            case PanelCmd::BothEyes:
+                return {L"One eye sees less toward the nose. This fills that side with the other eye's picture, for a wider view.",
+                        L"On, together with Symmetric view. Turn it off if things close to you look bent at the side."};
+            case PanelCmd::AlignSeam: return {L"Shifts the other eye's picture so that things meet where the two eyes join.", L"On."};
+            case PanelCmd::UndoVignette: return {L"Some games darken the edges of each eye. This evens that out, so you don't see where the two eyes join.", L"On."};
+            case PanelCmd::MatchBlur:
+                return {L"Some games draw the edges of each eye blurred. This blurs the other eye as much where the two join.",
+                        L"Off, unless things look doubled there: sharp on one side, smeared on the other."};
+            case PanelCmd::Symmetric:
+                return {L"Shows as much to the left as to the right, and as much up as down, so that straight ahead is in the middle.",
+                        L"On, together with Other eye fills the side. If that one is off, turn this off too, or it cuts away a lot of the view."};
+            case PanelCmd::FillEdges: return {L"When you turn fast, the view can reach past what the game drew. This fills that part with a blur instead of black.", L"On."};
+            case PanelCmd::Gamma: return {L"Corrects a picture that's much darker or paler than in the headset.", L"Off, unless the picture looks wrong."};
+            case PanelCmd::Eye: return {L"The eye whose picture is used for most of the view.", L"The one you aim with, so that sights line up for your viewers too."};
+            case PanelCmd::OutputSize:
+                if (first) return {L"The picture is as big as you make the window.", L"Fine for watching on your own screen."};
+                return {L"Always draws at this size, so that OBS gets a steady picture, and sizes the window to match.", L"The size you stream or record at."};
+            case PanelCmd::Compositor: return {L"Captures games that don't use OpenXR too, without menus or overlays in the picture.", L"On."};
+            case PanelCmd::ShowOverlays: return {L"Shows SteamVR's own mirror instead, with its menus and overlays. It can't be steadied well.", L"Off, unless viewers should see the overlays."};
+            case PanelCmd::MirrorFallback: return {L"Uses SteamVR's mirror when a game can't be captured directly. It can't be steadied well.", L"On only if a game shows no picture otherwise."};
+            case PanelCmd::StartWithSteamVR: return {L"SteamVR opens this viewer when it starts.", L"On, so you can't forget it."};
+            case PanelCmd::Tab:
+                if (first) return {L"How the picture looks. These settings can be different for each game.", L""};
+                return {L"Your main eye, the output size and the capture. The same for every game.", L""};
+            default: return {};
+        }
+    }
+
     enum class Kind { Card, Heading, Text, Status, Chip, Switch, Button, Slider, NameBox };
     struct Item {
         Kind kind;
@@ -206,7 +278,6 @@ private:
         std::wstring label, key;
         bool on = false, enabled = true;
     };
-    using Id = std::pair<PanelCmd, int>;
 
     static COLORREF ToColorref(UINT32 rgb) { return RGB(rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255); }
     static D2D1_COLOR_F Mix(UINT32 a, UINT32 b, float t) {
@@ -223,7 +294,7 @@ private:
     // Lays out every item for the current state, then sizes the window to fit, or to the screen with scrolling.
     void Arrange() {
         items_.clear();
-        const float left = kMargin, right = kWidth - kMargin, in = left + kPad, inRight = right - kPad;
+        const float left = kMargin, right = width_ - kMargin, in = left + kPad, inRight = right - kPad;
         float y = 8;
         size_t card = 0;
         const auto open = [&](const wchar_t* title, const wchar_t* key = L"") {
@@ -262,6 +333,34 @@ private:
         y += 28;
         close(10);
 
+        choices({{L"View", L""}, {L"App", L""}}, tab_, PanelCmd::Tab, 2);
+        y += kGap;
+        if (tab_ == 0) ArrangeView(open, close, choices, toggle, button, y, in, inRight);
+        else {
+            // What's about the player and the PC. Nothing here differs per game; everything on the other tab can.
+            open(L"Main eye", L"E");
+            choices({{L"Left", L""}, {L"Right", L""}}, state_.eye, PanelCmd::Eye, 2);
+            close(12);
+            open(L"Output size");
+            choices(state_.outputSizes, state_.outputSize, PanelCmd::OutputSize, static_cast<int>(std::max<size_t>(1, state_.outputSizes.size())));
+            close(12);
+            open(L"Capture");
+            y -= 4;
+            toggle(L"Capture any game through SteamVR", L"C", PanelCmd::Compositor, state_.compositor, true);
+            toggle(L"Show overlays (SteamVR's mirror)", L"V", PanelCmd::ShowOverlays, state_.showOverlays, true);
+            toggle(L"Use the mirror if nothing else works", L"M", PanelCmd::MirrorFallback, state_.mirrorFallback, true);
+            toggle(L"Open with SteamVR", L"", PanelCmd::StartWithSteamVR, state_.startWithSteamVR, true);
+            close(4);
+            items_.push_back({Kind::Text, {in, y - 4, inRight, y + 14}, PanelCmd::None, 0, L"These are the same for every game."});
+            y += 20;
+        }
+        content_ = y;
+        FitWindow();
+    }
+
+    // The settings that can differ per game. The arguments are Arrange's own building blocks and its position.
+    template <class Open, class Close, class Choices, class Toggle, class Button>
+    void ArrangeView(const Open& open, const Close& close, const Choices& choices, const Toggle& toggle, const Button& button, float& y, const float in, const float inRight) {
         if (!state_.game.empty()) {
             open(state_.game.c_str(), L"X");
             choices({{L"General settings", L""}, {L"This game's own", L""}}, state_.gameSettings, PanelCmd::GameSettings, 2);
@@ -328,40 +427,57 @@ private:
         toggle(L"Gamma fix (too dark or washed out)", L"G", PanelCmd::Gamma, state_.gamma);
         close(4);
 
-        // Everything above can differ per game. These are about the player and the PC, so they never do.
-        open(L"For all games");
-        items_.push_back({Kind::Text, {in, y, inRight, y + 18}, PanelCmd::None, 0, L"Main eye", L"E"});
-        y += 22;
-        choices({{L"Left", L""}, {L"Right", L""}}, state_.eye, PanelCmd::Eye, 2);
-        y += 8;
-        items_.push_back({Kind::Text, {in, y, inRight, y + 18}, PanelCmd::None, 0, L"Output size (a fixed one gives OBS a steady picture)"});
-        y += 22;
-        choices(state_.outputSizes, state_.outputSize, PanelCmd::OutputSize, static_cast<int>(std::max<size_t>(1, state_.outputSizes.size())));
-        y += 4;
-        toggle(L"Capture any game through SteamVR", L"C", PanelCmd::Compositor, state_.compositor);
-        toggle(L"Show overlays (SteamVR's mirror)", L"V", PanelCmd::ShowOverlays, state_.showOverlays);
-        toggle(L"Use the mirror if nothing else works", L"M", PanelCmd::MirrorFallback, state_.mirrorFallback);
-        toggle(L"Open with SteamVR", L"", PanelCmd::StartWithSteamVR, state_.startWithSteamVR);
-        close(4);
-        content_ = y;
+    }
 
+    // Sizes the window to what was laid out, or to the screen with scrolling.
+    void FitWindow() {
         MONITORINFO mi{sizeof(mi)};
         GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi);
         const int chrome = OuterSize(0, 0).cy;
         int room = mi.rcWork.bottom - mi.rcWork.top - chrome;
         wchar_t screenHeight[8] = {};  // tests: pretend the screen is this many pixels high
         if (GetEnvironmentVariableW(L"POX_VIEWER_TEST_SCREEN_HEIGHT", screenHeight, 8) > 0) room = std::min(room, _wtoi(screenHeight) - chrome);
-        const int height = std::min(Px(content_), room);
+        int height = std::min(Px(content_), room);
+        if (wantedHeight_ > 0) height = std::min(height, Px(wantedHeight_));
+        if (sizing_) {  // the player holds the edge: take the size as it is
+            RECT client{};
+            GetClientRect(hwnd_, &client);
+            height = client.bottom;
+        }
         view_ = height * 96 / dpi_;
         scroll_ = std::clamp(scroll_, 0.0f, std::max(0.0f, content_ - view_));
-        const SIZE outer = OuterSize(Px(kWidth), height);
+        if (sizing_) {
+            PlaceNameBox();
+            return;
+        }
+        const SIZE outer = OuterSize(Px(width_), height);
         RECT now{};
         GetWindowRect(hwnd_, &now);
         // Keep it on the screen when it grows.
         const LONG top = std::clamp(now.top, mi.rcWork.top, std::max(mi.rcWork.top, mi.rcWork.bottom - outer.cy));
-        if (now.right - now.left != outer.cx || now.bottom - now.top != outer.cy || top != now.top)
+        if (now.right - now.left != outer.cx || now.bottom - now.top != outer.cy || top != now.top) {
+            fitting_ = true;
             SetWindowPos(hwnd_, nullptr, now.left, top, outer.cx, outer.cy, SWP_NOZORDER | SWP_NOACTIVATE);
+            fitting_ = false;
+        }
         PlaceNameBox();
+    }
+
+    // The player dragged an edge. Tall enough for everything means it fits itself again, on every tab.
+    void TakeSize() {
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        if (client.right <= 0 || client.bottom <= 0) return;
+        width_ = std::clamp(client.right * 96 / dpi_, kMinWidth, kMaxWidth);
+        HideTip();
+        sizing_ = true;
+        Arrange();
+        sizing_ = false;
+        // Unless this tab is the short one, and the height was chosen on the other.
+        if (client.bottom < Px(content_)) wantedHeight_ = client.bottom * 96 / dpi_;
+        else if (wantedHeight_ < content_) wantedHeight_ = 0;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        handler_(PanelCmd::Resized, static_cast<int>(std::lround(width_)), std::round(wantedHeight_));
     }
 
     void PlaceNameBox() {
@@ -399,7 +515,20 @@ private:
         // Copied first: the handler changes the state, and with it the items.
         const PanelCmd cmd = i.cmd;
         const int index = i.kind == Kind::Switch ? !i.on : i.index;
+        if (cmd == PanelCmd::Tab) {
+            ShowTab(index);
+            return;
+        }
         if (i.kind != Kind::Slider) handler_(cmd, index, 0);
+    }
+    void ShowTab(int tab) {
+        if (tab == tab_) return;
+        tab_ = tab;
+        scroll_ = 0;
+        Arrange();
+        for (const Item& i : items_)
+            if (i.kind == Kind::Switch) slide_[i.cmd] = i.on ? 1.0f : 0.0f;  // may have changed while out of sight
+        InvalidateRect(hwnd_, nullptr, FALSE);
     }
     void DragSlider(int px) {
         const Item* i = Find(pressed_);
@@ -408,11 +537,24 @@ private:
         handler_(PanelCmd::Slider, i->index, std::clamp((x - i->r.left - inset) / (i->r.right - i->r.left - 2 * inset), 0.0f, 1.0f));
     }
     void ScrollTo(float to) {
+        HideTip();
         to = std::clamp(to, 0.0f, std::max(0.0f, content_ - view_));
         if (to == scroll_) return;
         scroll_ = to;
         PlaceNameBox();
         InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    // Its handle, in the margin beside the cards. Empty if everything fits.
+    D2D1_RECT_F ScrollBar() const {
+        if (content_ <= view_ + 1) return {};
+        const float h = std::max(24.0f, view_ * view_ / content_), top = (view_ - h) * scroll_ / (content_ - view_);
+        return {width_ - 8, top + 3, width_ - 3, top + h - 3};
+    }
+    bool OnScrollBar(int px) const { return content_ > view_ + 1 && px * 96 / dpi_ >= width_ - 11; }
+    void DragBar(int py) {
+        const D2D1_RECT_F bar = ScrollBar();
+        const float h = bar.bottom - bar.top + 6, room = view_ - h;
+        if (room > 1) ScrollTo((py * 96 / dpi_ - barGrip_) / room * (content_ - view_));
     }
     void MoveFocus(int step) {
         std::vector<const Item*> stops;
@@ -427,7 +569,58 @@ private:
         keyboard_ = true;
         if (stops[at]->r.top - 12 < scroll_) ScrollTo(stops[at]->r.top - 12);
         if (stops[at]->r.bottom + 12 > scroll_ + view_) ScrollTo(stops[at]->r.bottom + 12 - view_);
+        WaitForTip(focus_);
         InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    // ---- Tips ----
+
+    // Switched-off settings have one too: that's when it's asked what they do.
+    Id TipAt(int px, int py) const {
+        const float x = px * 96 / dpi_, y = py * 96 / dpi_ + scroll_;
+        for (const Item& i : items_)
+            if (i.cmd != PanelCmd::None && x >= i.r.left && x < i.r.right && y >= i.r.top && y < i.r.bottom) return {i.cmd, i.index};
+        return {PanelCmd::None, 0};
+    }
+    void WaitForTip(Id id) {
+        if (id == tip_) return;
+        HideTip();
+        tip_ = id;
+        if (id.first != PanelCmd::None && !TipFor(id).what.empty()) SetTimer(hwnd_, kTipTimer, kTipDelayMs, nullptr);
+    }
+    // Until the mouse or the focus goes to something else.
+    void HideTip() {
+        KillTimer(hwnd_, kTipTimer);
+        if (tipShown_) InvalidateRect(hwnd_, nullptr, FALSE);
+        tipShown_ = false;
+    }
+    void DrawTip() {
+        const Item* item = tipShown_ ? Find(tip_) : nullptr;
+        if (!item) return;
+        const Tip tip = TipFor(tip_);
+        const float left = kMargin, right = width_ - kMargin, pad = 10, gap = 5;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> what, suggestion;
+        DWRITE_TEXT_METRICS size{}, more{};
+        const std::wstring suggested = tip.suggestion.empty() ? L"" : L"Suggestion: " + tip.suggestion;
+        if (FAILED(dwrite_->CreateTextLayout(tip.what.c_str(), static_cast<UINT32>(tip.what.size()), tipFont_.Get(), right - left - 2 * pad, 1000, &what)) ||
+            FAILED(dwrite_->CreateTextLayout(suggested.c_str(), static_cast<UINT32>(suggested.size()), tipFont_.Get(), right - left - 2 * pad, 1000, &suggestion)))
+            return;
+        what->GetMetrics(&size);
+        if (!suggested.empty()) suggestion->GetMetrics(&more), more.height += gap;
+        const float height = size.height + more.height + 2 * pad;
+        // Below the setting, or above it if there's no room or the name box is there: that's a window, and would cover it.
+        float top = item->r.bottom - scroll_ + 6;
+        bool above = top + height > view_ - 4;
+        for (const Item& i : items_)
+            if (i.kind == Kind::NameBox && i.r.top - scroll_ < top + height && i.r.bottom - scroll_ > top) above = true;
+        if (above) top = std::max(4.0f, item->r.top - scroll_ - 6 - height);
+        const D2D1_RECT_F r{left, top, right, top + height};
+        Fill({r.left - 1, r.top - 1, r.right + 1, r.bottom + 1}, 9, 0x555E70);
+        Fill(r, 8, 0x2C313C);
+        brush_->SetColor(Mix(kText, kText, 0));
+        target_->DrawTextLayout({left + pad, top + pad}, what.Get(), brush_.Get());
+        brush_->SetColor(Mix(kAccent, kAccent, 0));
+        if (!suggested.empty()) target_->DrawTextLayout({left + pad, top + pad + size.height + gap}, suggestion.Get(), brush_.Get());
     }
 
     // ---- Drawing ----
@@ -507,10 +700,7 @@ private:
                     Text(i.label, heading_.Get(), i.r, kMuted);
                     if (!i.key.empty()) KeyCap(i.key, {i.r.right - 18, i.r.top, i.r.right, i.r.bottom});
                     break;
-                case Kind::Text:
-                    Text(i.label, small_.Get(), i.r, kMuted);
-                    if (!i.key.empty()) KeyCap(i.key, {i.r.right - 18, i.r.top, i.r.right, i.r.bottom});
-                    break;
+                case Kind::Text: Text(i.label, small_.Get(), i.r, kMuted); break;
                 case Kind::Status: {
                     const UINT32 colour = state_.light == PanelState::Light::Live ? kAccent : state_.light == PanelState::Light::Message ? kText : kAmber;
                     Circle(i.r.left + 6, mid, 8, [&] { auto c = Mix(kCard, colour, 0.28f); return c; }());
@@ -569,10 +759,8 @@ private:
             }
         }
         target_->SetTransform(D2D1::Matrix3x2F::Identity());
-        if (content_ > view_ + 1) {  // a thin marker of where this is in the whole panel
-            const float h = view_ * view_ / content_, top = (view_ - h) * scroll_ / (content_ - view_);
-            Fill({kWidth - 6, top + 3, kWidth - 3, top + h - 3}, 1.5f, 0x4A5160);
-        }
+        if (const D2D1_RECT_F bar = ScrollBar(); bar.bottom > bar.top) Fill(bar, 2.5f, draggingBar_ || overBar_ ? 0x7D879A : 0x4A5160);
+        DrawTip();
     }
 
     void StepSlides() {
@@ -595,15 +783,29 @@ private:
             case WM_PAINT: Paint(); return 0;
             case WM_TIMER:
                 if (wp == kSlideTimer) StepSlides();
+                if (wp == kTipTimer) {
+                    KillTimer(hwnd_, kTipTimer);
+                    tipShown_ = true;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
                 return 0;
             case WM_MOUSEMOVE: {
+                if (draggingBar_) {
+                    DragBar(GET_Y_LPARAM(lp));
+                    return 0;
+                }
+                if (OnScrollBar(GET_X_LPARAM(lp)) != overBar_) {
+                    overBar_ = !overBar_;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
                 if (pressed_.first == PanelCmd::Slider) {
                     DragSlider(GET_X_LPARAM(lp));
                     return 0;
                 }
-                const Id over = HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-                if (over != hover_) {
+                const Id over = HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)), about = TipAt(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                if (over != hover_ || about != tip_) {
                     hover_ = over;
+                    WaitForTip(about);
                     TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, hwnd_, 0};
                     TrackMouseEvent(&t);
                     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -612,6 +814,8 @@ private:
             }
             case WM_MOUSELEAVE:
                 hover_ = {PanelCmd::None, 0};
+                overBar_ = false;
+                WaitForTip(hover_);
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             case WM_SETCURSOR:
@@ -624,12 +828,29 @@ private:
             case WM_LBUTTONDBLCLK:
                 SetFocus(hwnd_);
                 keyboard_ = false;
+                HideTip();
+                if (OnScrollBar(GET_X_LPARAM(lp))) {
+                    // Beside the handle: it jumps there first, held in the middle.
+                    const D2D1_RECT_F bar = ScrollBar();
+                    const float y = GET_Y_LPARAM(lp) * 96 / dpi_;
+                    const bool on = y >= bar.top - 3 && y < bar.bottom + 3;
+                    barGrip_ = on ? y - (bar.top - 3) : (bar.bottom - bar.top + 6) / 2;
+                    draggingBar_ = true;
+                    SetCapture(hwnd_);
+                    DragBar(GET_Y_LPARAM(lp));
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
                 hover_ = pressed_ = focus_ = HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
                 if (pressed_.first != PanelCmd::None) SetCapture(hwnd_);
                 if (pressed_.first == PanelCmd::Slider) DragSlider(GET_X_LPARAM(lp));
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             case WM_LBUTTONUP: {
+                if (draggingBar_) {
+                    ReleaseCapture();  // WM_CAPTURECHANGED does the rest
+                    return 0;
+                }
                 const Id was = pressed_;
                 pressed_ = {PanelCmd::None, 0};
                 if (GetCapture() == hwnd_) ReleaseCapture();
@@ -640,19 +861,26 @@ private:
             }
             case WM_CAPTURECHANGED:
                 pressed_ = {PanelCmd::None, 0};
+                if (draggingBar_) InvalidateRect(hwnd_, nullptr, FALSE);
+                draggingBar_ = false;
                 return 0;
             case WM_MOUSEWHEEL: ScrollTo(scroll_ - GET_WHEEL_DELTA_WPARAM(wp) * 0.5f); return 0;
             case WM_KEYDOWN: {
                 const Item* i = Find(focus_);
+                HideTip();
                 if (wp == VK_TAB) MoveFocus(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
                 else if ((wp == VK_SPACE || wp == VK_RETURN) && i && Clickable(*i)) keyboard_ = true, Activate(*i);
                 else if ((wp == VK_LEFT || wp == VK_RIGHT) && i && i->kind == Kind::Slider && i->index < static_cast<int>(state_.sliders.size()))
                     handler_(PanelCmd::Slider, i->index, std::clamp(state_.sliders[i->index].position + (wp == VK_LEFT ? -0.01f : 0.01f), 0.0f, 1.0f));
+                else if (wp == VK_NEXT || wp == VK_PRIOR) ScrollTo(scroll_ + (wp == VK_PRIOR ? -0.9f : 0.9f) * view_);
                 else if (wp == VK_DOWN || wp == VK_UP) ScrollTo(scroll_ + (wp == VK_UP ? -40.0f : 40.0f));
                 return 0;
             }
             case WM_SETFOCUS:
-            case WM_KILLFOCUS: InvalidateRect(hwnd_, nullptr, FALSE); return 0;
+            case WM_KILLFOCUS:
+                HideTip();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
             case WM_CTLCOLOREDIT:
                 SetTextColor(reinterpret_cast<HDC>(wp), ToColorref(kText));
                 SetBkColor(reinterpret_cast<HDC>(wp), ToColorref(kControl));
@@ -660,12 +888,27 @@ private:
             case WM_DPICHANGED: {
                 dpi_ = static_cast<float>(HIWORD(wp));
                 const RECT* r = reinterpret_cast<const RECT*>(lp);
+                fitting_ = true;
                 SetWindowPos(hwnd_, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+                fitting_ = false;
                 MakeEditFont();
                 if (shown_) Arrange();
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
+            case WM_GETMINMAXINFO: {
+                if (!shown_) break;
+                const SIZE least = OuterSize(Px(kMinWidth), Px(std::min(kMinHeight, content_))), most = OuterSize(Px(kMaxWidth), Px(content_));
+                auto* limits = reinterpret_cast<MINMAXINFO*>(lp);
+                limits->ptMinTrackSize = {least.cx, least.cy};
+                limits->ptMaxTrackSize = {most.cx, most.cy};
+                return 0;
+            }
+            case WM_SIZE:
+                // Windows sends this when the window is first shown too, with nothing changed.
+                if (shown_ && !fitting_ && wp == SIZE_RESTORED && lp != size_) TakeSize();
+                size_ = lp;
+                return 0;
             case WM_CLOSE:
                 Show(false);
                 handler_(PanelCmd::Closed, 0, 0);
@@ -674,6 +917,17 @@ private:
                 if (const Item* i = Find({static_cast<PanelCmd>(wp & 255), static_cast<int>(wp >> 8)}))
                     return MAKELRESULT(Px((i->r.left + i->r.right) / 2), Px((i->r.top + i->r.bottom) / 2 - scroll_));
                 return -1;
+            case kTestShowTip: {
+                if (wp == 0) return tipShown_;
+                const Id id{static_cast<PanelCmd>(wp & 255), static_cast<int>(wp >> 8)};
+                const Tip tip = TipFor(id);
+                if (!Find(id) || tip.what.empty()) return 0;
+                HideTip();
+                tip_ = id;
+                tipShown_ = true;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return tip.suggestion.empty() ? 1 : 2;
+            }
         }
         return DefWindowProcW(hwnd_, msg, wp, lp);
     }
@@ -717,13 +971,21 @@ private:
     float content_ = 0, view_ = 0, scroll_ = 0;  // the whole panel's height, the visible part's, and where that starts
     std::map<PanelCmd, float> slide_;            // each switch's knob, 0 off to 1 on
     Id hover_{PanelCmd::None, 0}, pressed_{PanelCmd::None, 0}, focus_{PanelCmd::None, 0};
+    float width_ = kMinWidth, wantedHeight_ = 0;  // as the player sized it; no wanted height: fit what's in it
+    bool fitting_ = false, sizing_ = false;       // sizing the window ourselves, or the player is
+    LPARAM size_ = 0;                             // the last WM_SIZE's
+    bool draggingBar_ = false, overBar_ = false;
+    float barGrip_ = 0;  // where on the scroll bar's handle it's held
+    int tab_ = 0;  // 0: view, 1: app
+    Id tip_{PanelCmd::None, 0};  // what a tip is shown for, or waited for
+    bool tipShown_ = false;
     bool keyboard_ = false;  // show the focus ring only once the keyboard is used
     HDC memory_ = nullptr;
     HBITMAP bitmap_ = nullptr;
     SIZE bitmapSize_{};
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> body_, strong_, small_, heading_, keycap_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> body_, strong_, small_, heading_, keycap_, tipFont_;
     Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> target_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
 };

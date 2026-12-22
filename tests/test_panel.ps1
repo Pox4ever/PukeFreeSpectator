@@ -24,20 +24,22 @@ public static class U {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageW")] public static extern IntPtr SendText(IntPtr h, uint m, IntPtr w, string l);
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f);
   public struct R { public int l, t, r, b; }
   public struct P { public int x, y; }
 }
 "@
 [U]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 $env:POX_VIEWER_TEST_DIR = $Settings; $env:POX_CAPTURE_TEST_SUFFIX = '.paneltest';
-$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur','ResetGame') { $cmd[$n] = $i; $i++ }
+$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur','ResetGame','Tab','Resized') { $cmd[$n] = $i; $i++ }
 $script:fail = 0
 $checkProfiles = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'test_profiles.ps1'
 function Win($class) { $h = [IntPtr]::Zero; while (($h = [U]::FindWindowExW([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) { $q = 0; [U]::GetWindowThreadProcessId($h, [ref]$q) | Out-Null; if ($q -eq $script:p.Id) { return $h } } }
 function Start-It { $script:p = Start-Process $Exe -PassThru; Start-Sleep -Seconds 2; $script:panel = Win 'PoxVrControls'; $script:main = Win 'PoxVrViewer' }
 function Stop-It { [U]::PostMessageW($script:main, 0x10, 0, 0) | Out-Null; if (-not $script:p.WaitForExit(8000)) { 'did not exit'; $script:fail++; $script:p.Kill() } }
 function Where-Is($n, $ix) { [U]::SendMessageW($script:panel, 0x8029, [IntPtr]($cmd[$n] + 256 * $ix), [IntPtr]::Zero).ToInt64() }
-function Click($n, $ix = 0, $dx = 0) { $at = Where-Is $n $ix; if ($at -eq -1) { return $false }; $at = [IntPtr]($at + $dx); [U]::SendMessageW($script:panel, 0x200, 0, $at) | Out-Null; [U]::SendMessageW($script:panel, 0x201, 1, $at) | Out-Null; [U]::SendMessageW($script:panel, 0x202, 0, $at) | Out-Null; Start-Sleep -Milliseconds 60; return $true }
+# On the other tab? Then go there first, as a player would.
+function Click($n, $ix = 0, $dx = 0) { $at = Where-Is $n $ix; if ($at -eq -1 -and $n -ne 'Tab') { foreach ($tab in 0, 1) { Click 'Tab' $tab | Out-Null; $at = Where-Is $n $ix; if ($at -ne -1) { break } } }; if ($at -eq -1) { return $false }; $at = [IntPtr]($at + $dx); [U]::SendMessageW($script:panel, 0x200, 0, $at) | Out-Null; [U]::SendMessageW($script:panel, 0x201, 1, $at) | Out-Null; [U]::SendMessageW($script:panel, 0x202, 0, $at) | Out-Null; Start-Sleep -Milliseconds 60; return $true }
 function Key($k) { [U]::PostMessageW($script:panel, 0x100, [IntPtr]$k, 0) | Out-Null; Start-Sleep -Milliseconds 60 }
 function Shot($name) { Start-Sleep -Milliseconds 450; $r = New-Object U+R; [U]::GetWindowRect($script:panel, [ref]$r) | Out-Null; $b = New-Object Drawing.Bitmap ($r.r - $r.l), ($r.b - $r.t); $g = [Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc(); [U]::PrintWindow($script:panel, $dc, 2) | Out-Null; $g.ReleaseHdc($dc); $b.Save("$Dir\$name.png", 'Png'); "  $name $($b.Width)x$($b.Height)" }
 function Ini($k) { $m = Select-String -Path "$Settings\viewer.ini" -Pattern "^$k=(.*)$"; if ($m) { $m.Matches[0].Groups[1].Value } }
@@ -75,7 +77,7 @@ Check "Custom kept: $(Ini presetName)" ((Ini 'presetName') -eq 'Custom'); Check 
 "-- keyboard only: shortcut, Tab, Space, slider arrows"
 Start-It
 Key 0x35; [U]::PostMessageW($script:panel, 0x7, 0, 0) | Out-Null
-for ($k = 0; $k -lt 13; $k++) { Key 0x09 }   # Fullscreen, six presets, four to start from, two sliders
+for ($k = 0; $k -lt 15; $k++) { Key 0x09 }   # Fullscreen, two tabs, six presets, four to start from, two sliders
 Key 0x27; Key 0x27; Shot 'keyboard'
 $edit = [U]::FindWindowExW($script:panel, [IntPtr]::Zero, 'Edit', [NullString]::Value); $e = New-Object U+R; $o = New-Object U+R
 [U]::GetWindowRect($edit, [ref]$e) | Out-Null; [U]::GetWindowRect($script:panel, [ref]$o) | Out-Null
@@ -95,15 +97,53 @@ Check "opened again with 1080p chosen: window $got, want 1920x1080" ($got -eq '1
 Stop-It
 "-- focus ring, small screen with scrolling, live source"
 Start-It; Click 'Preset' 5 | Out-Null; Key 0x09; Key 0x09; Shot 'focus'; Stop-It
-$env:POX_VIEWER_TEST_SCREEN_HEIGHT = '900'
+$env:POX_VIEWER_TEST_SCREEN_HEIGHT = '600'
 Start-It
-Check 'last switch starts below the small window' ((Where-Is 'MirrorFallback' 0) -shr 16 -gt 900)
+Check 'last switch starts below the small window' ((Where-Is 'Gamma' 0) -shr 16 -gt 600)
 for ($k = 0; $k -lt 12; $k++) { [U]::SendMessageW($script:panel, 0x20A, [IntPtr](-120 * 65536), 0) | Out-Null }
-$was = Ini 'useMirror'
-Check 'reachable after scrolling' ((((Where-Is 'MirrorFallback' 0) -shr 16) -band 0xFFFF) -lt 900)
-Click 'MirrorFallback' | Out-Null; Shot 'small'
-Stop-It; Check 'and clickable there' ((Ini 'useMirror') -ne $was)
+$was = Ini 'gammaFix'
+Check 'reachable after scrolling' ((((Where-Is 'Gamma' 0) -shr 16) -band 0xFFFF) -lt 600)
+Click 'Gamma' | Out-Null; Shot 'small'
+Stop-It; Check 'and clickable there' ((Ini 'gammaFix') -ne $was); Check "a small screen isn't taken for the player's own size: $(Ini panelHeight)" ((Ini 'panelHeight') -eq '0')
 $env:POX_VIEWER_TEST_SCREEN_HEIGHT = $null
+"-- tabs, and a tip for every setting"
+function Tip($n, $ix = 0) { [U]::SendMessageW($script:panel, 0x802A, [IntPtr]($cmd[$n] + 256 * $ix), [IntPtr]::Zero).ToInt64() }
+Start-It; Click 'Preset' 5 | Out-Null
+Check 'App settings are not on View' ((Where-Is 'Compositor' 0) -eq -1 -and (Where-Is 'Gamma' 0) -ne -1)
+foreach ($n in 'Upright', 'BothEyes', 'AlignSeam', 'UndoVignette', 'MatchBlur', 'Symmetric', 'FillEdges', 'Gamma') { Check "$n has a tip with a suggestion" ((Tip $n) -eq 2) }
+0..5 | ForEach-Object { Check "preset $_ has a tip with a suggestion" ((Tip 'Preset' $_) -eq 2) }; 0..3 | ForEach-Object { Check "slider $_ too" ((Tip 'Slider' $_) -eq 2) }
+foreach ($n in 'SavePreset', 'BackToDefaults') { Check "$n has a tip" ((Tip $n) -eq 1) }
+Tip 'Symmetric' | Out-Null; Shot 'tip_symmetric'; Tip 'Slider' 3 | Out-Null; Shot 'tip_crop'
+Click 'Tab' 1 | Out-Null; Check 'and the other way round' ((Where-Is 'Compositor' 0) -ne -1 -and (Where-Is 'Gamma' 0) -eq -1); Shot 'app'
+foreach ($n in 'Compositor', 'ShowOverlays', 'MirrorFallback', 'StartWithSteamVR') { Check "$n has a tip with a suggestion" ((Tip $n) -eq 2) }
+0..1 | ForEach-Object { Check "eye $_ too" ((Tip 'Eye' $_) -eq 2) }; 0..3 | ForEach-Object { Check "output size $_ too" ((Tip 'OutputSize' $_) -eq 2) }
+Tip 'Compositor' | Out-Null; Shot 'tip_app'
+Click 'Tab' 0 | Out-Null; Stop-It
+Start-It; Key 0x09; Key 0x09; $soon = Tip 'None'; Start-Sleep -Milliseconds 900
+Check 'a tip comes up by itself, after a moment' ($soon -eq 0 -and (Tip 'None') -eq 1)
+Click 'Gamma' | Out-Null; Check 'and goes on a click' ((Tip 'None') -eq 0); Stop-It
+"-- resizing: wider, shorter, scrolled by wheel and bar, and kept for the next time"
+function PanelSize { $c = New-Object U+R; [U]::GetClientRect($script:panel, [ref]$c) | Out-Null; $c }
+function Resize($w, $h) { $c = PanelSize; $o = New-Object U+R; [U]::GetWindowRect($script:panel, [ref]$o) | Out-Null; [U]::SetWindowPos($script:panel, [IntPtr]::Zero, 0, 0, $w + ($o.r - $o.l) - $c.r, $h + ($o.b - $o.t) - $c.b, 0x16) | Out-Null; Start-Sleep -Milliseconds 100 }
+Start-It; Click 'Tab' 0 | Out-Null; $full = PanelSize; $w = [int]($full.r * 1.3)
+Resize $w 500; $got = PanelSize; Check "sized to $($w)x500: $($got.r)x$($got.b)" ($got.r -eq $w -and $got.b -eq 500)
+Check 'the switches moved along with the edge' (((Where-Is 'Preset' 5) -band 0xFFFF) -gt $full.r * 0.8); Shot 'resized'
+$low = (Where-Is 'Gamma' 0) -shr 16; [U]::SendMessageW($script:panel, 0x20A, [IntPtr](-120 * 65536), 0) | Out-Null
+Check 'the wheel scrolls' (((Where-Is 'Gamma' 0) -shr 16) -lt $low)
+$x = $got.r - 6
+for ($k = 0; $k -lt 3; $k++) {  # a real mouse moving meanwhile can take the drag away
+  [U]::SendMessageW($script:panel, 0x201, 1, [IntPtr]($x + 20 * 65536)) | Out-Null; [U]::SendMessageW($script:panel, 0x200, 1, [IntPtr]($x + 499 * 65536)) | Out-Null; [U]::SendMessageW($script:panel, 0x202, 0, [IntPtr]($x + 499 * 65536)) | Out-Null
+  $y = ((Where-Is 'Gamma' 0) -shr 16); if ($y -lt 500) { break }
+}
+Check "dragging the bar down shows the last switch: at $y" ($y -gt 0 -and $y -lt 500); Shot 'resized_end'
+$was = Ini 'gammaFix'; Click 'Gamma' | Out-Null
+Click 'Tab' 1 | Out-Null; $app = PanelSize; Click 'Tab' 0 | Out-Null; $got = PanelSize; Check "back from App ($($app.b) high) it's as before: $($got.r)x$($got.b)" ([Math]::Abs($got.b - 500) -le 1 -and $got.r -eq $w)
+Stop-It; Check 'a switch works after scrolling' ((Ini 'gammaFix') -ne $was)
+Start-It; $got = PanelSize; Check "opened at the same size: $($got.r)x$($got.b)" ([Math]::Abs($got.b - 500) -le 2 -and [Math]::Abs($got.r - $w) -le 2)
+Resize $got.r 5000; $got = PanelSize; Check "no taller than what's in it: $($got.b), was $($full.b)" ($got.b -eq $full.b)
+Resize 50 50; $got = PanelSize; Check "nor smaller than usable: $($got.r)x$($got.b)" ([Math]::Abs($got.r - $full.r) -le 1 -and $got.b -ge 200)
+Stop-It; Remove-Item "$Settings\viewer.ini"
+"-- live source"
 Remove-Item "$Settings\viewer.ini"
 $b = Split-Path $Exe
 $g = Start-Process "$b\fake_game.exe" -ArgumentList "`"$b\pox_layer.dll`" 14" -PassThru -WindowStyle Hidden

@@ -90,6 +90,7 @@ struct Settings : pox::GameLook {
     bool compositorCapture = true;
     bool startWithSteamVR = true;  // SteamVR starts the viewer along with itself
     bool panelVisible = true;
+    int panelWidth = 0, panelHeight = 0;  // the controls panel's, if the player sized it
     int outputSize = 0;
     int eye = 0;  // the main (dominant) eye
     pox::MirrorPoseMode poseMode = pox::MirrorPoseMode::RenderPose;
@@ -113,6 +114,8 @@ Settings LoadSettings() {
     s.compositorCapture = read(L"compositorCapture", s.compositorCapture) != 0;
     s.startWithSteamVR = read(L"startWithSteamVR", s.startWithSteamVR) != 0;
     s.panelVisible = read(L"panelVisible", s.panelVisible) != 0;
+    s.panelWidth = std::max(0, read(L"panelWidth", 0));
+    s.panelHeight = std::max(0, read(L"panelHeight", 0));
     s.outputSize = std::clamp(read(L"outputSize", s.outputSize), 0, kOutputSizeCount - 1);
     s.eye = read(L"eye", s.eye) ? 1 : 0;
     s.poseMode = read(L"mirrorPoseLatest", 0) ? pox::MirrorPoseMode::Latest : pox::MirrorPoseMode::RenderPose;
@@ -127,6 +130,8 @@ pox::IniLines SettingsLines(const Settings& s) {
     add(L"compositorCapture", s.compositorCapture);
     add(L"startWithSteamVR", s.startWithSteamVR);
     add(L"panelVisible", s.panelVisible);
+    add(L"panelWidth", s.panelWidth);
+    add(L"panelHeight", s.panelHeight);
     add(L"outputSize", s.outputSize);
     add(L"eye", s.eye);
     add(L"mirrorPoseLatest", s.poseMode == pox::MirrorPoseMode::Latest);
@@ -496,7 +501,8 @@ private:
     void CreatePanel(HINSTANCE instance) {
         // OBS Window and Display Capture see it like any other window. It used to be hidden from capture, which only
         // kept it out of the player's own screenshots: OBS captures the viewer window, not this one.
-        if (!panel_.Create(instance, hwnd_,static_cast<int>(kMaxPresetName), [this](pox::PanelCmd cmd, int index, float value) { OnPanel(cmd, index, value); })) return;
+        panel_.SetSize(settings.panelWidth, settings.panelHeight);
+        if (!panel_.Create(instance, hwnd_, static_cast<int>(kMaxPresetName), [this](pox::PanelCmd cmd, int index, float value) { OnPanel(cmd, index, value); })) return;
         SyncPanel();
         panel_.Show(settings.panelVisible);
     }
@@ -529,9 +535,16 @@ private:
             const std::wstring& name = presets_[i].name;
             const wchar_t* key = !presets_[i].builtIn ? L"" : name == kOffName ? L"0" : name == L"Wide" ? L"1" : name == L"Narrow" ? L"2" : name == L"Mild" ? L"3" : L"4";
             s.presets.push_back({name, key});
+            pox::PanelState::Choice& choice = s.presets.back();
+            if (!presets_[i].builtIn) choice.tip = L"A preset you saved.";
+            else if (name == kOffName) choice.tip = L"No steadying: the picture moves exactly like your head.", choice.suggestion = L"Only to compare.";
+            else if (name == L"Mild") choice.tip = L"Steadies a little and cuts off the least. It follows quick turns closely.", choice.suggestion = L"For fast games, or to show as much as possible.";
+            else if (name == L"Wide") choice.tip = L"Steadier than Mild, and still a wide view.", choice.suggestion = L"A good middle if Strong cuts off too much.";
+            else if (name == L"Narrow") choice.tip = L"Steadier than Wide, and more zoomed in.", choice.suggestion = L"For calm games where you look at one thing for long.";
+            else choice.tip = L"The steadiest. It cuts off the most and lags a little behind quick turns.", choice.suggestion = L"Start here. If you miss too much of the view, try Wide.";
             if (name == settings.presetName) s.preset = static_cast<int>(i);
         }
-        s.presets.push_back({kCustomName, L"5"});
+        s.presets.push_back({kCustomName, L"5", L"Your own values, with sliders.", L"Start from the preset you like best, then change one slider at a time."});
         const NamedPreset* active = FindPreset(settings.presetName);
         if (settings.presetName == kOffName) {
             s.presetHint = L"Your head movement, unchanged";
@@ -681,6 +694,10 @@ private:
             case Cmd::ResetGame: ResetGameSettings(); return;
             case Cmd::Fullscreen: ToggleFullscreen(); break;
             case Cmd::Closed: settings.panelVisible = false; return;
+            case Cmd::Resized:
+                settings.panelWidth = index;
+                settings.panelHeight = static_cast<int>(value);
+                return;
             default: return;
         }
         UpdateTitle();
