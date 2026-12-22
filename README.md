@@ -77,7 +77,32 @@ cd PukeFreeSpectator
 Each test ends with "all passed". They need a real graphics card, but no headset and no SteamVR. After changing the
 controls panel, also run `tests\test_panel.ps1`: it clicks through the panel and saves pictures of it.
 
-## Install
+## Run it without the zip
+
+For a PC where you also build it, like the one with the Valve Index:
+
+1. Set up the PC and build, as in the two sections above. While the repository is private, `git clone` asks you to sign
+   in to GitHub.
+2. Close all games, open PowerShell **as administrator** in the `PukeFreeSpectator` folder and install the OpenXR part:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\install-layer-machine.ps1
+   ```
+
+   Do this again after a rebuild that changed `src/layer`. `scripts\uninstall-layer-machine.ps1` removes it.
+3. Start SteamVR, then the viewer:
+
+   ```powershell
+   .\build\pox_viewer.exe
+   ```
+
+4. Start an OpenXR game. The window's title should say `(game)`. Then try an OpenVR game: `(compositor)`.
+
+On a Valve Index, leave out the capture driver: it only does something with Virtual Desktop. If something doesn't work
+there, follow the "Valve Index plan" in [CLAUDE.md](CLAUDE.md). On someone else's PC, sign out of GitHub (and Claude) when
+you're done.
+
+## Install from a zip
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\make_package.ps1
