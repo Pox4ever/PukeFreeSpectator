@@ -27,7 +27,8 @@ The files aren't signed, which is why it asks.
 Use
 ---
 1. Start PukeFreeSpectator (desktop shortcut). A window and a small controls panel open.
-   After that first start it also opens by itself whenever SteamVR starts, and closes when SteamVR does. To stop that,
+   It also opens by itself whenever SteamVR starts, and closes when SteamVR does. (If SteamVR was running while you
+   installed: from the next time on, after you opened PukeFreeSpectator once yourself.) To stop that,
    turn off "Open with SteamVR" in the panel (or in SteamVR's settings, under Startup / Shutdown overlay apps).
 2. Start SteamVR and a game, as usual.
 3. The window title says where the picture comes from:

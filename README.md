@@ -81,7 +81,8 @@ cd PukeFreeSpectator
 Each test ends with "all passed". They need a real graphics card, but no headset and no SteamVR. `test_minimize` shows a
 viewer window for about 15 seconds; run it by itself, since other windows opening can disturb it. After changing the
 controls panel, also run `tests\test_panel.ps1`: it clicks through the panel and saves pictures of it. After changing the
-updater, the installer or the package, run `tests\test_update.ps1`: it updates a viewer from start to finish.
+updater, the installer or the package, run `tests\test_install.ps1` and `tests\test_update.ps1`, which updates a viewer
+from start to finish.
 
 ## Run it without the zip
 

@@ -110,6 +110,40 @@ try {
     Remove-OldInstall (Join-Path $env:ProgramFiles 'pox-vr-tools') $target $key 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\pox-vr-tools' @(
         (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\pox-vr-tools.lnk'), (Join-Path $env:PUBLIC 'Desktop\pox-vr-tools.lnk'))
 
+    # SteamVR opens an app along with itself only if it knew it before it started. The viewer registers itself too, but only
+    # once it has met a running SteamVR. Without this, the first SteamVR start after installing didn't open it. Writes the same
+    # two files as SteamVR does. Returns whether SteamVR will open it.
+    function Add-ToSteamVR($vrpaths, $manifest, $viewerIni) {
+        if (-not (Test-Path $vrpaths)) { return $false }
+        if ((Test-Path $viewerIni) -and (Select-String -Path $viewerIni -Pattern '^startWithSteamVR=0' -Quiet)) { return $false }  # the player's choice
+        $config = "$(@((Get-Content $vrpaths -Raw | ConvertFrom-Json).config)[0])"
+        if (-not $config -or -not (Test-Path $config)) { return $false }
+        $plain = New-Object Text.UTF8Encoding $false  # as SteamVR writes them, without a mark in front
+        $appconfig = Join-Path $config 'appconfig.json'
+        $apps = if (Test-Path $appconfig) { Get-Content $appconfig -Raw -Encoding UTF8 | ConvertFrom-Json } else { [pscustomobject]@{ manifest_paths = @() } }
+        $known = @($apps.manifest_paths | Where-Object { $_ })
+        if ($known -notcontains $manifest) {
+            # A copy in another folder gives way to this one.
+            $list = @($known | Where-Object { $_ -notlike '*\pukefreespectator.vrmanifest' }) + $manifest
+            $apps | Add-Member -NotePropertyName manifest_paths -NotePropertyValue $list -Force
+            [IO.File]::WriteAllText($appconfig, ($apps | ConvertTo-Json -Depth 10), $plain)
+        }
+        $own = Join-Path $config 'vrappconfig\pukefreespectator.viewer.vrappconfig'
+        if (-not (Test-Path $own)) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $own) | Out-Null
+            [IO.File]::WriteAllText($own, "{`r`n   `"autolaunch`" : true,`r`n   `"last_launch_time`" : `"0`"`r`n}`r`n", $plain)
+        }
+        return $true
+    }
+    # While SteamVR runs it would write over this; then the viewer does it when it's opened.
+    if (-not (Get-Process vrserver -ErrorAction SilentlyContinue)) {
+        try {
+            if (Add-ToSteamVR (Join-Path $env:LOCALAPPDATA 'openvr\openvrpaths.vrpath') (Join-Path $target 'pukefreespectator.vrmanifest') (Join-Path $env:LOCALAPPDATA 'PukeFreeSpectator\viewer.ini')) {
+                Write-Host 'It opens along with SteamVR.'
+            }
+        } catch { Write-Host "Could not add it to SteamVR's apps; the viewer does that when it's opened. ($($_.Exception.Message))" }
+    }
+
     # Shortcuts in the Start menu and on the desktop, for every user.
     $shell = New-Object -ComObject WScript.Shell
     $exe = Join-Path $target 'pox_viewer.exe'

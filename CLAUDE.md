@@ -212,6 +212,10 @@ light band.
 
 ## Known traps
 
+- **"Open with SteamVR" works only if SteamVR knew the viewer before it started.** The viewer can register itself only while
+  SteamVR runs, which is too late for that run, so `Install.ps1` writes it down too (`Add-ToSteamVR`) unless SteamVR is running.
+  A copy from `build` never registers. SteamVR's log then says `Started auto launch dashboard pukefreespectator.viewer`.
+
 - **Windows' window capture gives OBS about 50 pictures a second** on a 165 Hz screen (measured), with or without the viewer's
   frame rate limit (`frame_limiter.h`, 60 by default). Repeated frames in a recording come from there first
   (viewer-wishlist.md, section 9). `fake_game.exe` makes only about 50 a second itself, unless given `120fps`.

@@ -38,9 +38,9 @@ try {
         # The viewer registers itself as a SteamVR app, to start along with SteamVR. Only its line goes.
         $appconfig = Join-Path "$(@($paths.config)[0])" 'appconfig.json'
         if ((Test-Path $appconfig) -and (Get-Content $appconfig -Raw) -match 'pukefreespectator\.vrmanifest') {
-            $apps = Get-Content $appconfig -Raw | ConvertFrom-Json
+            $apps = Get-Content $appconfig -Raw -Encoding UTF8 | ConvertFrom-Json
             $apps.manifest_paths = @(@($apps.manifest_paths) | Where-Object { $_ -notlike '*pukefreespectator.vrmanifest' })
-            $apps | ConvertTo-Json -Depth 10 | Set-Content $appconfig -Encoding UTF8
+            [IO.File]::WriteAllText($appconfig, ($apps | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding $false))  # without a mark in front, as SteamVR does
             Write-Host 'Removed from SteamVR''s apps.'
         }
     }

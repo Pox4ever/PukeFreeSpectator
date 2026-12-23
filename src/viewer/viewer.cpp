@@ -381,14 +381,11 @@ private:
     }
 
     // Only the installed copy, which has Uninstall.ps1 beside it: a build being tried out mustn't take its place.
+    static bool Installed() { return GetFileAttributesW((ExeDir() + L"\\Uninstall.ps1").c_str()) != INVALID_FILE_ATTRIBUTES; }
     void RegisterWithSteamVR() {
-        if (!TestSettingsDir().empty()) return;
-        wchar_t path[MAX_PATH] = {};
-        GetModuleFileNameW(nullptr, path, MAX_PATH);
-        std::wstring dir = path;
-        dir = dir.substr(0, dir.find_last_of(L"\\/"));
-        const std::wstring manifest = dir + L"\\pukefreespectator.vrmanifest";
-        if (GetFileAttributesW((dir + L"\\Uninstall.ps1").c_str()) == INVALID_FILE_ATTRIBUTES || GetFileAttributesW(manifest.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+        if (!TestSettingsDir().empty() || !Installed()) return;
+        const std::wstring manifest = ExeDir() + L"\\pukefreespectator.vrmanifest";
+        if (GetFileAttributesW(manifest.c_str()) == INVALID_FILE_ATTRIBUTES) return;
         const std::string error = steamvr_.Register(manifest, "pukefreespectator.viewer", settings.startWithSteamVR);
         if (!error.empty()) SetStatus(L"SteamVR didn't take it: " + std::wstring(error.begin(), error.end()));
     }
@@ -820,6 +817,7 @@ private:
             case Cmd::StartWithSteamVR:
                 settings.startWithSteamVR = on;
                 registeredOn_ = 0;  // tell SteamVR
+                if (on && !Installed()) SetStatus(L"Only an installed copy can");
                 break;
             case Cmd::OutputSize: SetOutputSize(index); break;
             case Cmd::FrameRate: settings.frameRate = kFrameRates[std::clamp(index, 0, kFrameRateCount - 1)].perSecond; break;
