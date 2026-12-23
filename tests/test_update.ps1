@@ -115,6 +115,7 @@ try {
     Check 'nothing asked' ((Asked) -eq 0)
     Open-Tab $old 1; Shot $old 'off'
     Click $old 32 | Out-Null; Check 'asked after a click, and nothing installed' ((Wait-For { (Asked) -eq 1 }) -and -not $old.HasExited -and (Installed-Version) -eq '2026.1.1')
+    Start-Sleep -Seconds 1; Check 'choosing "Tell me" checks again, and the viewer lives' ((Click $old 31 1) -and (Wait-For { (Asked) -eq 2 }) -and -not (Start-Sleep -Seconds 1) -and -not $old.HasExited)
     Close-All
 
     '-- a damaged download is not installed'

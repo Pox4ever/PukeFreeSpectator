@@ -21,7 +21,14 @@ std::string Json(const std::string& tag, const std::string& name, const std::str
 }  // namespace
 
 int main() {
-    winrt::init_apartment();
+    // Two checks, each on a thread of its own that ends before the next, as in the viewer. Nothing else here may start COM:
+    // that would hide the crash this once caused.
+    for (int i = 0; i < 2; ++i)
+        std::thread([] {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            pox::ReleaseFromJson("{\"tag_name\":\"v1.2\",\"assets\":[]}", L"");
+            CoUninitialize();
+        }).join();
     using pox::Newer;
     Check(Newer(L"2026.12.24", L"2026.12.23"), "a later day is newer");
     Check(Newer(L"2027.1.1", L"2026.12.31"), "a later year too, whatever the month");

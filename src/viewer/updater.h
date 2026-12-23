@@ -76,6 +76,13 @@ struct Release {
 // PukeFreeSpectator-<version>.zip, under `downloads`, with its SHA-256.
 inline std::optional<Release> ReleaseFromJson(const std::string& json, const std::wstring& downloads) {
     using namespace winrt::Windows::Data::Json;
+    // C++/WinRT remembers Windows' JSON reader, but COM unloads it when the last thread using COM ends, and each check has a
+    // thread of its own: the second one then crashed. This keeps COM up until the program ends.
+    static const HRESULT keepCom = [] {
+        CO_MTA_USAGE_COOKIE cookie{};
+        return CoIncrementMTAUsage(&cookie);
+    }();
+    if (FAILED(keepCom)) return {};
     const auto text = [](const JsonObject& o, const wchar_t* key) -> std::wstring {
         const IJsonValue v = o.TryLookup(key);
         return v && v.ValueType() == JsonValueType::String ? std::wstring(v.GetString()) : std::wstring();
@@ -205,7 +212,6 @@ public:
     void Check(bool download) {
         if (!Begin(State::Checking)) return;
         std::thread([=, shared = shared_, api = api_, packages = packages_, mine = version_, folder = downloads_] {
-            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             std::vector<uint8_t> data;
             const DWORD status = HttpGet(api, kMostJson, &data);
             if (status == 404) return shared->Set(State::Failed, L"No update found on GitHub");
