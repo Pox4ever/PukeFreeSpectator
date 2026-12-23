@@ -32,7 +32,7 @@ public static class U {
 "@
 [U]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 $env:POX_VIEWER_TEST_DIR = $Settings; $env:POX_CAPTURE_TEST_SUFFIX = '.paneltest';
-$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur','ResetGame','Tab','Resized','FrameRate') { $cmd[$n] = $i; $i++ }
+$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur','ResetGame','Tab','Resized','FrameRate','Updates','UpdateNow') { $cmd[$n] = $i; $i++ }
 $script:fail = 0
 $checkProfiles = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'test_profiles.ps1'
 function Win($class) { $h = [IntPtr]::Zero; while (($h = [U]::FindWindowExW([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) { $q = 0; [U]::GetWindowThreadProcessId($h, [ref]$q) | Out-Null; if ($q -eq $script:p.Id) { return $h } } }
@@ -120,6 +120,7 @@ foreach ($n in 'SavePreset', 'BackToDefaults') { Check "$n has a tip" ((Tip $n) 
 Tip 'Symmetric' | Out-Null; Shot 'tip_symmetric'; Tip 'Slider' 3 | Out-Null; Shot 'tip_crop'
 Click 'Tab' 1 | Out-Null; Check 'and the other way round' ((Where-Is 'Compositor' 0) -ne -1 -and (Where-Is 'Gamma' 0) -eq -1); Shot 'app'
 foreach ($n in 'Compositor', 'ShowOverlays', 'MirrorFallback', 'StartWithSteamVR') { Check "$n has a tip with a suggestion" ((Tip $n) -eq 2) }
+Check 'a copy built here has nothing to update' ((Where-Is 'Updates' 0) -eq -1 -and (Where-Is 'UpdateNow' 0) -eq -1)
 0..1 | ForEach-Object { Check "eye $_ too" ((Tip 'Eye' $_) -eq 2) }; 0..3 | ForEach-Object { Check "output size $_ too" ((Tip 'OutputSize' $_) -eq 2); Check "frame rate $_ too" ((Tip 'FrameRate' $_) -eq 2) }
 Tip 'Compositor' | Out-Null; Shot 'tip_app'; Tip 'FrameRate' 2 | Out-Null; Shot 'tip_framerate'
 Click 'Tab' 0 | Out-Null; Stop-It

@@ -62,6 +62,16 @@ at 60. "No limit" takes about twice as much from the graphics card, and is only 
 "Game Capture" works too; there, tick "Allow Transparency" for the same effect.
 
 
+Updates
+-------
+When it opens, PukeFreeSpectator asks GitHub (where it's published) whether there's a newer version. If so, it downloads and
+installs that before a game starts, and opens again. Windows asks you to allow it, as it did for the install. If SteamVR
+opened it, it waits until SteamVR closes, so that nothing interrupts you while you play. Say no, and it won't ask again for
+that version; the "Update" button still installs it.
+On the panel's "App" tab, under Updates, you can choose "Tell me" (it only says when there's a new version) or "Off" (it
+never looks by itself). "Check now" looks at once. Your settings are kept. Nothing about you or your PC is sent.
+
+
 Games with anti-cheat
 ---------------------
 The OpenXR part loads into OpenXR games. For an online game with anti-cheat, leave it out: add the game's exe name

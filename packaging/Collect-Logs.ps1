@@ -18,6 +18,9 @@ if (Test-Path $data) { Copy-Item (Join-Path $data '*') (New-Item -ItemType Direc
 $tempLayerLog = Join-Path $env:TEMP 'PukeFreeSpectator-layer.log'
 if (Test-Path $tempLayerLog) { Copy-Item $tempLayerLog (Join-Path $work 'PukeFreeSpectator') -Force }
 
+$updateLog = Join-Path $env:ProgramFiles 'PukeFreeSpectator\update.log'
+if (Test-Path $updateLog) { Copy-Item $updateLog $work -Force }
+
 # SteamVR's logs: the server (which headset, which drivers), the compositor (where the capture DLL runs) and the
 # viewer's own SteamVR connection.
 $steam = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath

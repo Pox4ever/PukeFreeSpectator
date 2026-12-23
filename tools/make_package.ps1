@@ -2,10 +2,11 @@
 Builds the package to give someone: dist\PukeFreeSpectator-<version>\ and the same as a zip beside it. Run build.cmd first;
 this only collects what it built, with the install scripts and README from packaging\.
 
-  make_package.ps1 [-Version 2026.11.08]
+  make_package.ps1 [-Version 2026.11.08] [-Dist <another folder than dist>]
 #>
-param([string]$Version = (Get-Date -Format 'yyyy.MM.dd'))
+param([string]$Version = (Get-Date -Format 'yyyy.MM.dd'), [string]$Dist = '')
 $ErrorActionPreference = 'Stop'
+if ($Version -notmatch '^\d{1,8}(\.\d{1,8}){0,5}$') { throw "The version must be numbers with dots, like 2026.12.23 or 2026.12.23.1: the viewer compares them." }
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $build = Join-Path $root 'build'
 $packaging = Join-Path $root 'packaging'
@@ -23,6 +24,7 @@ $files = [ordered]@{
     'files\tools\capture_driver.ps1'                               = Join-Path $root 'tools\capture_driver.ps1'
     'files\Install.ps1'                                            = Join-Path $packaging 'Install.ps1'
     'files\Uninstall.ps1'                                          = Join-Path $packaging 'Uninstall.ps1'
+    'files\Update.ps1'                                             = Join-Path $packaging 'Update.ps1'
     'files\Collect-Logs.ps1'                                       = Join-Path $packaging 'Collect-Logs.ps1'
     'files\README.txt'                                             = Join-Path $packaging 'README.txt'
     'README.txt'                                                   = Join-Path $packaging 'README.txt'
@@ -42,7 +44,7 @@ if ((Test-Path $newViewer) -and (Get-FileHash $newViewer).Hash -ne (Get-FileHash
 }
 
 $name = "PukeFreeSpectator-$Version"
-$dist = Join-Path $root 'dist'
+$dist = if ($Dist) { $Dist } else { Join-Path $root 'dist' }
 $out = Join-Path $dist $name
 $zip = "$out.zip"
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
@@ -57,3 +59,4 @@ Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip
 $size = [math]::Round((Get-Item $zip).Length / 1MB, 2)
 Write-Host "Package: $zip ($size MB)"
 Write-Host "Folder:  $out"
+Write-Host "To publish it as an update: a GitHub release tagged v$Version with that zip attached, under that name."

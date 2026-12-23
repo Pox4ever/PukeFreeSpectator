@@ -41,6 +41,23 @@ What must be refreshed after a change:
 
 `tools\make_package.ps1` builds the installable zip from `build`.
 
+## Updates and releases
+
+An installed viewer (one with `version.txt` and `Update.ps1` beside it; `build` has neither) looks at the newest GitHub release
+of `kReleaseRepo` when it opens (`src/viewer/updater.h`; the choices are in `TendUpdates` in viewer.cpp). To publish one: `build.cmd`,
+the tests, `make_package.ps1`, then a release tagged `v<version>` with that zip attached, under the name it has. Drafts and
+pre-releases aren't offered. Things to keep:
+
+- The tag, the zip's name and its `version.txt` must hold the same version: numbers with dots, compared part by part. A second
+  one on a day is `2026.12.23.1`. If the zip says an older version than the tag, viewers install it at every start.
+- The zip must match the SHA-256 GitHub lists for it. The viewer checks it, then the installed `Update.ps1` again as administrator,
+  in a folder others can't write to. That's no proof of who published it: whoever can publish releases there can run
+  anything on every player's PC.
+- `Update.ps1` is the installed (old) one, and calls the new package's `files\Install.ps1 -Quiet -TestTarget ''`. Keep those.
+- By itself it installs only after 4 s without a game, once per version, and never while SteamVR opened the viewer: then after
+  SteamVR has closed. `tests\test_update.ps1` runs whole updates against a server of its own; a viewer under test never asks
+  GitHub. What it can't check is the question Windows asks. `update.log` in Program Files says what an update did.
+
 ## Game profiles
 
 `src/viewer/game_profiles.h`. Ready-made ones are in `profiles/` (copied to `build\profiles` and into the package); the

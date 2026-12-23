@@ -321,3 +321,15 @@ the mask, which is what brings the fault out.
 
 **Spout2 output:** the viewer would publish its image as a shared GPU texture for a Spout plugin in OBS, which isn't
 installed here. Only worth adding if Game Capture turns out not to be good enough.
+
+## 11. Updates (built 2026-12-23)
+
+The viewer finds new versions among the project's GitHub releases and installs them, by itself or on a click (how that works and
+how to publish one: "Updates and releases" in CLAUDE.md). Choices made:
+
+- **At the start, not before it.** The viewer opens as always and looks meanwhile, so a slow or missing connection never holds it
+  up. With an update it closes and opens again after a few seconds.
+- **Not while SteamVR opened it.** Windows asks for permission on the desktop, which nobody sees with a headset on. The update is
+  downloaded and waits until SteamVR closes.
+- **One try per version.** After a "no" to Windows, or an update that failed, only the button tries that version again.
+- Not yet seen: Windows' question and an install into Program Files through an update. The tests install into their own folder.

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,7 @@
 #include "panel.h"
 #include "rtss_guard.h"
 #include "steamvr_source.h"
+#include "updater.h"
 #include "warp_renderer.h"
 
 using Microsoft::WRL::ComPtr;
@@ -89,14 +91,20 @@ std::wstring SettingsDir() {
 std::wstring SettingsPath() { return SettingsDir() + L"\\viewer.ini"; }
 std::wstring PresetsPath() { return SettingsDir() + L"\\presets.ini"; }
 std::wstring OwnProfilesDir() { return SettingsDir() + L"\\profiles"; }
-// The profiles that come with the program, beside it.
-std::wstring ReadyMadeProfilesDir() {
-    if (const std::wstring test = TestSettingsDir(); !test.empty()) return test + L"\\readymade";
+std::wstring ExeDir() {
     wchar_t path[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, path, MAX_PATH);
     const std::wstring exe = path;
-    return exe.substr(0, exe.find_last_of(L"\\/")) + L"\\profiles";
+    return exe.substr(0, exe.find_last_of(L"\\/"));
 }
+// The profiles that come with the program, beside it.
+std::wstring ReadyMadeProfilesDir() {
+    if (const std::wstring test = TestSettingsDir(); !test.empty()) return test + L"\\readymade";
+    return ExeDir() + L"\\profiles";
+}
+
+// What to do about new versions, as in the panel.
+enum Updates { kUpdateAutomatic, kUpdateTell, kUpdateOff };
 
 // The GameLook part can be different per game; the rest is the same for all.
 struct Settings : pox::GameLook {
@@ -109,6 +117,8 @@ struct Settings : pox::GameLook {
     int outputSize = 0;
     int frameRate = 60;  // one of kFrameRates
     int eye = 0;  // the main (dominant) eye
+    int updates = kUpdateAutomatic;
+    std::wstring triedUpdate;  // the last version it began to install by itself. Once is enough: the player may have said no
     pox::MirrorPoseMode poseMode = pox::MirrorPoseMode::RenderPose;
 };
 
@@ -135,6 +145,8 @@ Settings LoadSettings() {
     s.outputSize = std::clamp(read(L"outputSize", s.outputSize), 0, kOutputSizeCount - 1);
     if (const int rate = read(L"frameRate", s.frameRate); FrameRateIndex(rate) >= 0) s.frameRate = rate;
     s.eye = read(L"eye", s.eye) ? 1 : 0;
+    s.updates = std::clamp(read(L"updates", s.updates), 0, 2);
+    s.triedUpdate = pox::IniText(path, L"viewer", L"triedUpdate");
     s.poseMode = read(L"mirrorPoseLatest", 0) ? pox::MirrorPoseMode::Latest : pox::MirrorPoseMode::RenderPose;
     return s;
 }
@@ -152,6 +164,8 @@ pox::IniLines SettingsLines(const Settings& s) {
     add(L"outputSize", s.outputSize);
     add(L"frameRate", s.frameRate);
     add(L"eye", s.eye);
+    add(L"updates", s.updates);
+    out.push_back({L"triedUpdate", s.triedUpdate});
     add(L"mirrorPoseLatest", s.poseMode == pox::MirrorPoseMode::Latest);
     return out;
 }
@@ -262,8 +276,11 @@ public:
             MessageBoxW(hwnd_, L"Could not open shared memory. A different version of the layer may be running.", L"PukeFreeSpectator", MB_ICONERROR);
             return false;
         }
+        updater_.Init(ExeDir(), SettingsDir() + L"\\update");
+        if (settings.updates != kUpdateOff) updater_.Check(settings.updates == kUpdateAutomatic);
         CreatePanel(instance);
         UpdateTitle();
+        if (wcsstr(commandLine, L"--after-update")) SetStatus(L"Updated to " + updater_.Version());
         return true;
     }
 
@@ -292,10 +309,16 @@ public:
             else Sleep(1);  // mirror frames have no event to wait on
             RenderLatest();
         }
+        // SteamVR opened this viewer and has closed now, so nobody is playing any more.
+        const bool install = closedWithSteamVR_ && MayInstallByItself();
+        if (install) settings.triedUpdate = updater_.Get().latest;
+        if (install) afterClosing_ = updater_.InstallAfterClosing();
         SaveChanges();
         steamvr_.Shutdown();
+        CloseHandle(oneViewer_);  // what's left to do mustn't keep a new viewer from opening
         return 0;
     }
+    std::function<void()> AfterClosing() const { return afterClosing_; }
 
 private:
     static bool IsShortcut(WPARAM key) {
@@ -347,6 +370,7 @@ private:
         steamvr_.KeepLayersApart(!settings.showOverlays && !fromGame && pox::CaptureDriverActive());
         sawSteamVR_ = sawSteamVR_ || steamvr_.Connected();
         if (launchedBySteamVR_ && (steamvr_.TakeQuit() || (sawSteamVR_ && !running))) {
+            closedWithSteamVR_ = true;
             DestroyWindow(hwnd_);
             return;
         }
@@ -376,6 +400,7 @@ private:
         if (now - lastGameCheckMs_ < 500) return;
         lastGameCheckMs_ = now;
         SaveChanges();
+        TendUpdates();
         KeepSteamVR();
         const DWORD pid = GameProcess();
         if (pid && pid != gamePid_) {
@@ -384,6 +409,81 @@ private:
         } else if (gamePid_ && pid != gamePid_ && pox::ProcessExeNameAsWritten(gamePid_) != game_.Exe()) {
             LeaveGame();
             UpdateTitle();
+        }
+    }
+
+    // ---- Updates ----
+
+    bool MayInstallByItself() const {
+        const pox::Updater::Status u = updater_.Get();
+        return settings.updates == kUpdateAutomatic && u.state == pox::Updater::State::Ready && u.latest != settings.triedUpdate;
+    }
+
+    void TendUpdates() {
+        using State = pox::Updater::State;
+        const pox::Updater::Status u = updater_.Get();
+        if (u.state == State::Installed) {
+            StartUpdatedViewer();
+            return;
+        }
+        // Never while something is being shown, nor when SteamVR opened the viewer: the player has the headset on then, and
+        // wouldn't see Windows asking. That one waits until SteamVR closes.
+        const uint64_t now = GetTickCount64();
+        if (source_ != Source::None || gamePid_ || launchedBySteamVR_ || (steamvr_.Connected() && steamvr_.SceneProcess())) busyMs_ = now;
+        const bool idle = now - busyMs_ > 4000;  // a game that's already running takes a moment to show up
+        if (u.state == State::Ready && (installWhenReady_ || (idle && MayInstallByItself()))) {
+            installWhenReady_ = false;
+            settings.triedUpdate = u.latest;
+            updater_.Install();
+        }
+        if (!(updater_.Get() == shownUpdate_)) SyncPanel();
+    }
+
+    void UpdateButton() {
+        using State = pox::Updater::State;
+        const State s = updater_.Get().state;
+        installWhenReady_ = s == State::Available || s == State::Ready || s == State::Declined;
+        if (s == State::Available) updater_.Download();
+        else if (s != State::Ready) updater_.Check(s == State::Declined);  // one that's ready is installed by TendUpdates
+    }
+
+    // The files are in place. The new viewer waits for this one to be gone.
+    void StartUpdatedViewer() {
+        const std::wstring exe = ExeDir() + L"\\pox_viewer.exe";
+        std::wstring command = L"\"" + exe + L"\" --after-update=" + std::to_wstring(GetCurrentProcessId());
+        if (launchedBySteamVR_) command += L" --from-steamvr";
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, ExeDir().c_str(), &si, &pi)) {
+            AllowSetForegroundWindow(pi.dwProcessId);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        DestroyWindow(hwnd_);
+    }
+
+    void DescribeUpdates(pox::PanelState* s) {
+        using State = pox::Updater::State;
+        const pox::Updater::Status u = shownUpdate_ = updater_.Get();
+        const std::wstring mine = L"Version " + updater_.Version();
+        s->updates = settings.updates;
+        s->canUpdate = u.state != State::NotInstalled;
+        s->updateButton = L"Check now";
+        switch (u.state) {
+            case State::NotInstalled:
+                s->updateStatus = L"Built on this PC. Only an installed copy updates itself.";
+                s->updateButton.clear();
+                break;
+            case State::Idle: s->updateStatus = mine; break;
+            case State::Checking: s->updateStatus = mine + L". Checking..."; s->updateButton.clear(); break;
+            case State::UpToDate: s->updateStatus = mine + L", the latest"; break;
+            case State::Available:
+            case State::Ready: s->updateStatus = u.latest + L" is out"; s->updateButton = L"Update"; s->updateWaiting = true; break;
+            case State::Downloading: s->updateStatus = L"Downloading " + u.latest + L"..."; s->updateButton.clear(); break;
+            case State::Installing:
+            case State::Installed: s->updateStatus = L"Installing " + u.latest + L"..."; s->updateButton.clear(); break;
+            case State::Declined: s->updateStatus = u.latest + L" wasn't allowed"; s->updateButton = L"Update"; s->updateWaiting = true; break;
+            case State::Failed: s->updateStatus = u.error; s->updateButton = L"Try again"; break;
         }
     }
 
@@ -614,6 +714,7 @@ private:
         s.outputSize = settings.outputSize;
         for (const FrameRate& r : kFrameRates) s.frameRates.push_back({r.name, L""});
         s.frameRate = FrameRateIndex(settings.frameRate);
+        DescribeUpdates(&s);
         panel_.Set(std::move(s));
     }
 
@@ -722,6 +823,12 @@ private:
                 break;
             case Cmd::OutputSize: SetOutputSize(index); break;
             case Cmd::FrameRate: settings.frameRate = kFrameRates[std::clamp(index, 0, kFrameRateCount - 1)].perSecond; break;
+            case Cmd::Updates:
+                settings.updates = std::clamp(index, 0, 2);
+                if (settings.updates == kUpdateAutomatic) settings.triedUpdate.clear();
+                if (settings.updates != kUpdateOff) updater_.Check(settings.updates == kUpdateAutomatic);
+                break;
+            case Cmd::UpdateNow: UpdateButton(); break;
             case Cmd::GameSettings: SetGameSettings(on); break;
             case Cmd::CopyGame: CopyGameSettings(); return;
             case Cmd::PasteGame: PasteGameSettings(); return;
@@ -1262,6 +1369,12 @@ private:
     uint64_t lastGameCheckMs_ = 0;
     HANDLE oneViewer_ = nullptr;
     bool launchedBySteamVR_ = false;
+    bool closedWithSteamVR_ = false;
+    pox::Updater updater_;
+    pox::Updater::Status shownUpdate_;  // what the panel says
+    bool installWhenReady_ = false;     // the player clicked "Update"
+    uint64_t busyMs_ = GetTickCount64();  // when a game or SteamVR last needed the viewer
+    std::function<void()> afterClosing_;
     bool sawSteamVR_ = false;
     int registeredOn_ = 0;  // the SteamVR connection the viewer last registered on
     uint64_t lastSteamVRCheckMs_ = 0;
@@ -1303,7 +1416,20 @@ private:
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
-    Viewer viewer;
-    if (!viewer.Create(instance, GetCommandLineW())) return 1;
-    return viewer.Run();
+    // After an update, the viewer from before it saves its settings and closes first.
+    if (const wchar_t* after = wcsstr(GetCommandLineW(), L"--after-update=")) {
+        if (HANDLE old = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(_wtoi(after + 15)))) {
+            WaitForSingleObject(old, 15000);
+            CloseHandle(old);
+        }
+    }
+    std::function<void()> afterClosing;
+    {
+        Viewer viewer;
+        if (!viewer.Create(instance, GetCommandLineW())) return 1;
+        viewer.Run();
+        afterClosing = viewer.AfterClosing();
+    }
+    if (afterClosing) afterClosing();
+    return 0;
 }

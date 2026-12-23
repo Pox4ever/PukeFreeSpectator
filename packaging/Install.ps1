@@ -2,13 +2,16 @@
 Installs PukeFreeSpectator for all users: the viewer, the SteamVR capture DLL and the OpenXR layer, into
 C:\Program Files\PukeFreeSpectator. Run through Install.cmd, which asks for administrator rights.
 
+-Quiet is for Update.ps1, which installs an update for a running viewer: nothing to press, and the viewer stays open (it
+starts the new one itself). A problem is passed on as an error.
+
 -TestTarget <folder> installs the files into that folder only (no registry, no shortcuts, no admin needed), to check
 the package.
 #>
-param([string]$TestTarget = '')
+param([switch]$Quiet, [string]$TestTarget = '')
 # Started without administrator rights (from Install.cmd): ask Windows for them and run again.
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin -and -not $TestTarget) {
+if (-not $isAdmin -and -not $TestTarget -and -not $Quiet) {
     try { Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$($MyInvocation.MyCommand.Path)`"" }
     catch { Write-Host 'Install needs administrator rights; Windows asked and the answer was no.' -ForegroundColor Red; Read-Host 'Press Enter to close' | Out-Null }
     exit
@@ -17,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 $source = Split-Path -Parent $MyInvocation.MyCommand.Path
 $testing = [bool]$TestTarget
 
-function Pause-End { if (-not $testing) { Write-Host ''; Read-Host 'Press Enter to close' | Out-Null } }
+function Pause-End { if (-not $testing -and -not $Quiet) { Write-Host ''; Read-Host 'Press Enter to close' | Out-Null } }
 
 try {
     if (-not $testing) {
@@ -25,13 +28,13 @@ try {
         if (-not $admin) { throw 'Run Install.cmd: it needs administrator rights.' }
         if (-not [Environment]::Is64BitOperatingSystem) { throw 'PukeFreeSpectator needs 64-bit Windows.' }
     }
-    $required = 'pox_viewer.exe', 'pox_compositor.dll', 'pox_layer.dll', 'XR_APILAYER_POX_stabilizer.json', 'Uninstall.ps1', 'Collect-Logs.ps1'
+    $required = 'pox_viewer.exe', 'pox_compositor.dll', 'pox_layer.dll', 'XR_APILAYER_POX_stabilizer.json', 'Uninstall.ps1', 'Update.ps1', 'Collect-Logs.ps1'
     foreach ($f in $required) { if (-not (Test-Path (Join-Path $source $f))) { throw "The package is incomplete: $f is missing. Extract the whole zip and run Install.cmd again." } }
     $target = if ($testing) { $TestTarget } else { Join-Path $env:ProgramFiles 'PukeFreeSpectator' }
 
     # A running viewer would hold its files; it's safe to close.
     $viewer = Get-Process pox_viewer -ErrorAction SilentlyContinue
-    if ($viewer -and -not $testing) {
+    if ($viewer -and -not $testing -and -not $Quiet) {
         # Ask first: killing it leaves what it shares with a running game in a bad state, which older layers don't notice.
         Write-Host 'Closing the running viewer...'
         $viewer | ForEach-Object { [void]$_.CloseMainWindow() }
@@ -133,6 +136,7 @@ try {
     Write-Host "PukeFreeSpectator $version is installed." -ForegroundColor Green
     Write-Host 'Start it from the desktop shortcut, then start SteamVR and a game. README.txt has the details.'
 } catch {
+    if ($Quiet) { throw }
     Write-Host ''
     Write-Host "Install failed: $($_.Exception.Message)" -ForegroundColor Red
 } finally {

@@ -75,11 +75,13 @@ cd PukeFreeSpectator
 .\build\test_e2e.exe .\build\pox_layer.dll
 .\build\driver_test\test_capture_driver.exe .\build\capture_driver\poxcapture\bin\win64\driver_poxcapture.dll
 .\build\test_minimize.exe
+.\build\test_update.exe
 ```
 
-Each test ends with "all passed". They need a real graphics card, but no headset and no SteamVR. The last one shows a
-viewer window for about 15 seconds. After changing the
-controls panel, also run `tests\test_panel.ps1`: it clicks through the panel and saves pictures of it.
+Each test ends with "all passed". They need a real graphics card, but no headset and no SteamVR. `test_minimize` shows a
+viewer window for about 15 seconds; run it by itself, since other windows opening can disturb it. After changing the
+controls panel, also run `tests\test_panel.ps1`: it clicks through the panel and saves pictures of it. After changing the
+updater, the installer or the package, run `tests\test_update.ps1`: it updates a viewer from start to finish.
 
 ## Run it without the zip
 
@@ -114,6 +116,10 @@ powershell -ExecutionPolicy Bypass -File tools\make_package.ps1
 
 That makes `dist\PukeFreeSpectator-<date>.zip`. Extract it and run `Install.cmd` (asks for administrator rights). The zip's
 `README.txt` is the user guide; its source is [packaging/README.txt](packaging/README.txt).
+
+An installed viewer updates itself from this project's [releases](https://github.com/Pox4ever/PukeFreeSpectator/releases):
+by itself, only when asked, or not at all ("Updates" on the panel's "App" tab). To publish an update, make a release tagged
+`v<version>`, for example `v2026.12.23`, and attach the zip under the name it was given.
 
 ## Where things are
 

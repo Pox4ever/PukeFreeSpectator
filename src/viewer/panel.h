@@ -34,6 +34,7 @@ enum class PanelCmd {
     None, Preset, EditCopy, DeletePreset, Eye, BothEyes, AlignSeam, UndoVignette, Upright, Symmetric, Gamma, FillEdges,
     Compositor, ShowOverlays, MirrorFallback, OutputSize, Fullscreen, Slider, BackToDefaults, SavePreset, Closed,
     GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom, MatchBlur, ResetGame, Tab, Resized, FrameRate,
+    Updates, UpdateNow,
 };
 
 struct PanelState {
@@ -70,6 +71,11 @@ struct PanelState {
     int outputSize = 0;
     std::vector<Choice> frameRates;  // the first is for no limit
     int frameRate = 0;
+    int updates = 0;             // 0 install them, 1 only say so, 2 don't look
+    std::wstring updateStatus;   // the version, and what's known about a newer one
+    std::wstring updateButton;   // empty while there's nothing to click
+    bool updateWaiting = false;  // a newer version can be installed
+    bool canUpdate = false;      // this copy was installed, not built here
     bool operator==(const PanelState&) const = default;
 };
 
@@ -268,9 +274,14 @@ private:
             case PanelCmd::ShowOverlays: return {L"Shows SteamVR's own mirror instead, with its menus and overlays. It can't be steadied well.", L"Off, unless viewers should see the overlays."};
             case PanelCmd::MirrorFallback: return {L"Uses SteamVR's mirror when a game can't be captured directly. It can't be steadied well.", L"On only if a game shows no picture otherwise."};
             case PanelCmd::StartWithSteamVR: return {L"SteamVR opens this viewer when it starts.", L"On, so you can't forget it."};
+            case PanelCmd::Updates:
+                if (first) return {L"Looks for a new version when the viewer opens, and installs it before a game starts. If SteamVR opened the viewer, it waits until SteamVR closes. Windows asks you to allow it.", L"This one, so that you always have the latest fixes."};
+                if (id.second == 1) return {L"Looks for a new version when the viewer opens, and only tells you here.", L"If you want to choose when to update."};
+                return {L"Never looks by itself. You can still check with the button.", L"Only if this PC has no internet."};
+            case PanelCmd::UpdateNow: return {L"Checks GitHub for a new version, or installs the one it found. The viewer closes and opens again, so the picture is gone for a few seconds.", L""};
             case PanelCmd::Tab:
                 if (first) return {L"How the picture looks. These settings can be different for each game.", L""};
-                return {L"Your main eye, the output size, the frame rate and the capture. The same for every game.", L""};
+                return {L"Your main eye, the output size, the frame rate, the capture and updates. The same for every game.", L""};
             default: return {};
         }
     }
@@ -339,7 +350,7 @@ private:
         y += 28;
         close(10);
 
-        choices({{L"View", L""}, {L"App", L""}}, tab_, PanelCmd::Tab, 2);
+        choices({{L"View", L""}, {state_.updateWaiting ? L"App (update)" : L"App", L""}}, tab_, PanelCmd::Tab, 2);
         y += kGap;
         if (tab_ == 0) ArrangeView(open, close, choices, toggle, button, y, in, inRight);
         else {
@@ -360,6 +371,15 @@ private:
             toggle(L"Use the mirror if nothing else works", L"M", PanelCmd::MirrorFallback, state_.mirrorFallback, true);
             toggle(L"Open with SteamVR", L"", PanelCmd::StartWithSteamVR, state_.startWithSteamVR, true);
             close(4);
+            open(L"Updates");
+            if (state_.canUpdate) {
+                choices({{L"Automatic", L""}, {L"Tell me", L""}, {L"Off", L""}}, state_.updates, PanelCmd::Updates, 3);
+                y += 8;
+            }
+            if (!state_.updateButton.empty()) button(state_.updateButton.c_str(), PanelCmd::UpdateNow, inRight - 84, inRight, 26);
+            items_.push_back({Kind::Text, {in, y, state_.updateButton.empty() ? inRight : inRight - 90, y + 26}, PanelCmd::None, 0, state_.updateStatus});
+            y += 26;
+            close(10);
             items_.push_back({Kind::Text, {in, y - 4, inRight, y + 14}, PanelCmd::None, 0, L"These are the same for every game."});
             y += 20;
         }
