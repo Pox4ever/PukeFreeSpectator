@@ -14,16 +14,19 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 
 #include "../common/stabilizer.h"
+#include "lens_mask.h"
 
 namespace pox {
 
 // A copy of a picture's used area with a full mip chain, for blurring and for the seam search.
 class MipCopy {
 public:
-    // Copies `srv`'s used area and builds the mips. False if this picture's format can't have mips made.
-    bool Prepare(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, float uMax, float vMax) {
+    // Copies `srv`'s used area and builds the mips. False if this picture's format can't have mips made. `lens` is the shape
+    // of the runtime's black mask, if it's known.
+    bool Prepare(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, float uMax, float vMax, const LensMask* lens = nullptr) {
         using Microsoft::WRL::ComPtr;
         if (!srv) return false;
         D3D11_SHADER_RESOURCE_VIEW_DESC view{};
@@ -43,7 +46,7 @@ public:
             texture_.Reset();
             srv_.Reset();
             rtv_.Reset();
-            sourceSeen_ = nullptr;  // the coverage pass needs a view of the new texture
+            ForgetSources();        // the coverage pass needs views of the new textures
             extents_.Reset();       // and the mask is learned again at the new size
             extentsSrv_.Reset();
             extentsUav_.Reset();
@@ -79,7 +82,7 @@ public:
             failed_ = false;
         }
         if (failed_) return false;
-        if (!CopyWithCoverage(ctx, texture.Get(), td, view, width, height)) {
+        if (!CopyWithCoverage(ctx, texture.Get(), td, view, width, height, lens)) {
             const D3D11_BOX box{0, 0, 0, width, height, 1};
             ctx->CopySubresourceRegion(texture_.Get(), 0, 0, 0, 0, texture.Get(), D3D11CalcSubresource(view.Texture2D.MostDetailedMip, 0, td.MipLevels), &box);
             coverage_ = false;
@@ -95,13 +98,23 @@ public:
     // Averaged down the mip chain, colour / alpha is then the picture's own colour with the mask left out, and a point in
     // the mask can be filled from the picture around it.
     bool coverage() const { return coverage_; }
+    // How far out the picture reaches in every 4th row (see the shader below), and how many of those rows there are.
+    ID3D11ShaderResourceView* extents() const { return extentsSrv_.Get(); }
+    UINT extentRows() const { return (height_ + 3) / 4; }
     // Learn the mask afresh: the picture is now another eye's.
     void ForgetMask() { freshMask_ = true; }
+    // Let go of the pictures copied from, which are the game's shared ones: holding on would keep them in video memory.
+    void ForgetSources() {
+        for (Source& s : sources_) s = {};
+        rtv_.Reset();
+    }
 
 private:
     struct MaskConstants {
         UINT size[4];     // picture width and height, rows of extents, 1 to start over
-        float creep[4];   // x: how far a row's extent shrinks back per frame, in texels
+        float creep[4];   // x: how far a row's extent shrinks back per frame, in texels, y: brighter than this isn't light
+                          // leaked into the mask, z: 1 if the mask's shape is known, w: this much of the brightness beside
+                          // it is half as bright to the eye
     };
     static DXGI_FORMAT NonSrgb(DXGI_FORMAT f) {
         switch (f) {
@@ -120,9 +133,12 @@ private:
     // the picture's sides. So for every 4th row, remember how far out the picture has ever been lit on each side; only
     // black beyond that (or within a few texels of it) is mask. A row widens at once and shrinks back very slowly, so a
     // dark scene doesn't grow the mask, while a full-screen flash that painted over it is forgotten in a few minutes.
+    // Where SteamVR says what shape the mask has, that's used instead, as long as the picture is dark there. Games draw
+    // glows over the mask too: in Blade & Sorcery on an Index, 1 to 20 of 255 beside a light, which passed for picture and
+    // showed as black patches.
     // Raw (non-sRGB) views where the format allows, so the colours go across bit for bit.
     bool CopyWithCoverage(ID3D11DeviceContext* ctx, ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& td, const D3D11_SHADER_RESOURCE_VIEW_DESC& view,
-                          UINT width, UINT height) {
+                          UINT width, UINT height, const LensMask* lens) {
         using Microsoft::WRL::ComPtr;
         ComPtr<ID3D11Device> device;
         ctx->GetDevice(&device);
@@ -135,11 +151,71 @@ StructuredBuffer<float2> extents : register(t1);    // per 4th row: the outermos
                                                     // then x: how bright the picture's rim is against just inside it,
                                                     // then per 4th row: the same reach with a dark rim left out
 RWStructuredBuffer<float2> learned : register(u0);
+StructuredBuffer<float2> lens : register(t2);       // the mask's shape as SteamVR has it: LENS_ROWS rows, 0 to 1
+#define LENS_ROWS 512
+#define FITS (2 * size.z + 1)                       // learned[FITS]: how sure it is that the picture has that shape, and
+                                                    // whether it's used (1)
+float2 LensAt(float v) {
+    const float f = saturate(v) * LENS_ROWS - 0.5;
+    const int a = clamp((int)floor(f), 0, LENS_ROWS - 1), b = min(a + 1, LENS_ROWS - 1);
+    return lerp(lens[a], lens[b], saturate(f - a));
+}
+// Does this picture have the mask SteamVR describes? A game may not draw it, or draw at another angle. Compares the
+// brightness just outside and just inside its edge, all the way round: with a mask it drops there. How lit the mask is says
+// little, since a torch behind it can shine all over it (Blade & Sorcery). Changes its mind only after a second of the
+// same answer, and not at all while it's too dark to tell.
+groupshared uint2 fitSums[64];
+float Near(float x, int y) {
+    float sum = 0;
+    for (int i = 0; i < 4; ++i) {
+        const float3 c = src.Load(int3(clamp((int)(x * size.x) + i * 3 - 4, 0, (int)size.x - 1), y, 0)).rgb;
+        sum += max(c.r, max(c.g, c.b));
+    }
+    return sum / 4;
+}
+[numthreads(64, 1, 1)]
+void cs_fits(uint k : SV_GroupIndex) {
+    uint2 sum = 0;  // no drop, looked at
+    if (creep.z > 0.5) {
+        for (int j = 0; j < 8; ++j) {
+            const float v = (k * 8 + j + 0.5) / 512;
+            const float2 e = LensAt(v);
+            const int y = min((int)(v * size.y), (int)size.y - 1);
+            if (e.y - e.x < 0.1) continue;
+            for (int s = 0; s < 2; ++s) {
+                const float hidden = s == 0 ? e.x : 1 - e.y;
+                if (hidden < 0.008) continue;
+                const float o = hidden - min(0.012, hidden / 2), i = hidden + 0.012;
+                const float outside = Near(s == 0 ? o : 1 - o, y), inside = Near(s == 0 ? i : 1 - i, y);
+                if (max(outside, inside) > creep.y) sum += uint2(outside > creep.w * inside ? 1 : 0, 1);
+            }
+        }
+    }
+    fitSums[k] = sum;
+    GroupMemoryBarrierWithGroupSync();
+    if (k != 0) return;
+    uint2 all_ = 0;
+    for (int i = 0; i < 64; ++i) all_ += fitSums[i];
+    const bool fits = all_.x * 2 < all_.y, dark = all_.y < 32;
+    float2 now = 0;
+    if (creep.z > 0.5 && size.w != 0) now = dark || fits ? 1 : 0;
+    else if (creep.z > 0.5) {
+        now = learned[FITS];
+        if (!dark) now.x = saturate(now.x + (fits ? 1 : -1) / 60.0);
+        now.y = now.x >= 1 ? 1 : now.x <= 0 ? 0 : now.y;
+    }
+    learned[FITS] = now;
+}
 bool Lit(int x, int y) { return any(src.Load(int3(x, y, 0)).rgb > 0); }
 [numthreads(64, 1, 1)]
 void cs_extents(uint3 id : SV_DispatchThreadID) {
     if (id.x >= size.z) return;
     const int w = size.x, y = min(id.x * 4 + 2, size.y - 1);
+    if (learned[FITS].y > 0.5) {
+        const float2 e = LensAt((y + 0.5) / size.y);
+        learned[id.x] = float2(ceil(e.x * w), floor(e.y * w) - 1);
+        return;
+    }
     float2 now = float2(w, -1);  // nothing lit
     // Two lit texels together, so a stray one doesn't count.
     [loop] for (int l = 0; l < w; l += 2)
@@ -204,6 +280,11 @@ float4 vs_main(uint id : SV_VertexID) : SV_Position { return float4(((id << 1) &
 float4 ps_main(float4 pos : SV_Position) : SV_Target {
     const float4 c = src.Load(int3(pos.xy, 0));
     if (InRim(pos.xy)) return float4(0, 0, 0, 0);
+    if (extents[FITS].y > 0.5) {
+        // The outermost two texels go too: filtered, they have some of the black in them.
+        const float2 e = LensAt(pos.y / size.y) * size.x;
+        return pos.x < e.x + 2 || pos.x > e.y - 2 ? float4(0, 0, 0, 0) : float4(c.rgb, 1);
+    }
     if (any(c.rgb > 0)) return float4(c.rgb, 1);
     // Between two learned rows, the narrower one counts: the mask's edge can run almost level there.
     const float row = (floor(pos.y) - 2) / 4;
@@ -214,13 +295,21 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
     return float4(0, 0, 0, mask ? 0 : 1);
 }
 )";
-            ComPtr<ID3DBlob> vs, ps, cs, csRim, csTrim, errors;
+            ComPtr<ID3DBlob> vs, ps, cs, csRim, csTrim, csFits, errors;
+            D3D11_BUFFER_DESC lb{};
+            lb.ByteWidth = LensMask::kRows * 2 * sizeof(float);
+            lb.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            lb.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            lb.StructureByteStride = 2 * sizeof(float);
             D3D11_BUFFER_DESC cb{};
             cb.ByteWidth = sizeof(MaskConstants);
             cb.Usage = D3D11_USAGE_DYNAMIC;
             cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            if (FAILED(device->CreateBuffer(&cb, nullptr, &maskConstants_)) ||
+            if (FAILED(device->CreateBuffer(&cb, nullptr, &maskConstants_)) || FAILED(device->CreateBuffer(&lb, nullptr, &lensRows_)) ||
+                FAILED(device->CreateShaderResourceView(lensRows_.Get(), nullptr, &lensRowsSrv_)) ||
+                FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "coverage", nullptr, nullptr, "cs_fits", "cs_5_0", 0, 0, &csFits, &errors)) ||
+                FAILED(device->CreateComputeShader(csFits->GetBufferPointer(), csFits->GetBufferSize(), nullptr, &csFits_)) ||
                 FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "coverage", nullptr, nullptr, "cs_extents", "cs_5_0", 0, 0, &cs, &errors)) ||
                 FAILED(device->CreateComputeShader(cs->GetBufferPointer(), cs->GetBufferSize(), nullptr, &csExtents_)) ||
                 FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "coverage", nullptr, nullptr, "cs_rim", "cs_5_0", 0, 0, &csRim, &errors)) ||
@@ -235,28 +324,22 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
         }
         if (!vs_) return false;
         const DXGI_FORMAT raw = Typeless(td.Format) ? NonSrgb(view.Format) : view.Format;
-        if (source != sourceSeen_ || raw != rawFormat_) {
-            sourceSeen_ = source;
-            rawFormat_ = raw;
-            sourceSrv_.Reset();
-            rtv_.Reset();
+        if (raw != rawFormat_) ForgetSources();
+        rawFormat_ = raw;
+        if (!rtv_) {
             UINT support = 0;
             if (FAILED(device->CheckFormatSupport(raw, &support)) || !(support & D3D11_FORMAT_SUPPORT_RENDER_TARGET)) return false;
-            D3D11_SHADER_RESOURCE_VIEW_DESC sd = view;
-            sd.Format = raw;
             D3D11_RENDER_TARGET_VIEW_DESC rd{};
             rd.Format = raw;
             rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-            if (FAILED(device->CreateShaderResourceView(source, &sd, &sourceSrv_)) || FAILED(device->CreateRenderTargetView(texture_.Get(), &rd, &rtv_))) {
-                sourceSrv_.Reset();
-                rtv_.Reset();
-            }
+            if (FAILED(device->CreateRenderTargetView(texture_.Get(), &rd, &rtv_))) return false;
         }
-        if (!sourceSrv_ || !rtv_) return false;
+        ID3D11ShaderResourceView* const sourceSrv = SourceView(device.Get(), source, view, raw);
+        if (!sourceSrv) return false;
         const UINT rows = (height + 3) / 4;
         if (!extents_) {
             D3D11_BUFFER_DESC sb{};
-            sb.ByteWidth = (2 * rows + 1) * 2 * sizeof(float);
+            sb.ByteWidth = (2 * rows + 2) * 2 * sizeof(float);
             sb.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
             sb.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
             sb.StructureByteStride = 2 * sizeof(float);
@@ -267,27 +350,36 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
             }
             freshMask_ = true;
         }
+        const bool lensKnown = lens && lens->reach.size() == 2 * LensMask::kRows;
+        if (lensKnown && !(*lens == lens_)) {
+            lens_ = *lens;
+            ctx->UpdateSubresource(lensRows_.Get(), 0, nullptr, lens_.reach.data(), 0, 0);
+        }
+        // 24 of 255, as the picture is stored or in linear light.
+        const bool linear = raw == DXGI_FORMAT_R16G16B16A16_FLOAT || NonSrgb(raw) != raw;
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(ctx->Map(maskConstants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
-        const MaskConstants mc{{width, height, rows, freshMask_ ? 1u : 0u}, {0.02f, 0, 0, 0}};
+        const MaskConstants mc{{width, height, rows, freshMask_ ? 1u : 0u}, {0.02f, linear ? 0.009f : 0.094f, lensKnown ? 1.0f : 0.0f, linear ? 0.22f : 0.5f}};
         std::memcpy(mapped.pData, &mc, sizeof(mc));
         ctx->Unmap(maskConstants_.Get(), 0);
         freshMask_ = false;
         ID3D11Buffer* maskCb = maskConstants_.Get();
-        ID3D11ShaderResourceView* from = sourceSrv_.Get();
+        ID3D11ShaderResourceView* from[3] = {sourceSrv, nullptr, lensRowsSrv_.Get()};
         ID3D11UnorderedAccessView* to = extentsUav_.Get();
-        ctx->CSSetShader(csExtents_.Get(), nullptr, 0);
+        ctx->CSSetShader(csFits_.Get(), nullptr, 0);
         ctx->CSSetConstantBuffers(0, 1, &maskCb);
-        ctx->CSSetShaderResources(0, 1, &from);
+        ctx->CSSetShaderResources(0, 3, from);
         ctx->CSSetUnorderedAccessViews(0, 1, &to, nullptr);
+        ctx->Dispatch(1, 1, 1);
+        ctx->CSSetShader(csExtents_.Get(), nullptr, 0);
         ctx->Dispatch((rows + 63) / 64, 1, 1);
         ctx->CSSetShader(csRim_.Get(), nullptr, 0);  // each reads what the one before wrote
         ctx->Dispatch(1, 1, 1);
         ctx->CSSetShader(csTrim_.Get(), nullptr, 0);
         ctx->Dispatch((rows + 63) / 64, 1, 1);
-        ID3D11ShaderResourceView* noFrom = nullptr;
+        ID3D11ShaderResourceView* noFrom[3] = {};
         ID3D11UnorderedAccessView* noTo = nullptr;
-        ctx->CSSetShaderResources(0, 1, &noFrom);
+        ctx->CSSetShaderResources(0, 3, noFrom);
         ctx->CSSetUnorderedAccessViews(0, 1, &noTo, nullptr);
         ctx->CSSetShader(nullptr, nullptr, 0);
 
@@ -299,17 +391,35 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
         ctx->IASetInputLayout(nullptr);
         ctx->VSSetShader(vs_.Get(), nullptr, 0);
         ctx->PSSetShader(ps_.Get(), nullptr, 0);
-        ID3D11ShaderResourceView* srvs[2] = {sourceSrv_.Get(), extentsSrv_.Get()};
-        ctx->PSSetShaderResources(0, 2, srvs);
+        ID3D11ShaderResourceView* srvs[3] = {sourceSrv, extentsSrv_.Get(), lensRowsSrv_.Get()};
+        ctx->PSSetShaderResources(0, 3, srvs);
         ctx->PSSetConstantBuffers(0, 1, &maskCb);
         ctx->Draw(3, 0);
-        ID3D11ShaderResourceView* noSrvs[2] = {};
-        ctx->PSSetShaderResources(0, 2, noSrvs);
+        ID3D11ShaderResourceView* noSrvs[3] = {};
+        ctx->PSSetShaderResources(0, 3, noSrvs);
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
         coverage_ = true;
         return true;
     }
 
+    // A view of `source` for the coverage pass. The game's pictures come round in turn, one shared texture per slot, so
+    // each one's view is kept. A view holds its texture, so no other texture can turn up at the same address meanwhile.
+    ID3D11ShaderResourceView* SourceView(ID3D11Device* device, ID3D11Texture2D* source, D3D11_SHADER_RESOURCE_VIEW_DESC view, DXGI_FORMAT raw) {
+        for (const Source& s : sources_)
+            if (s.texture == source) return s.srv.Get();
+        Source& s = sources_[nextSource_++ % kSources];  // the oldest one goes
+        s = {};
+        view.Format = raw;
+        if (FAILED(device->CreateShaderResourceView(source, &view, &s.srv))) return nullptr;
+        s.texture = source;
+        return s.srv.Get();
+    }
+
+    static constexpr UINT kSources = 4;  // as many as there are slots
+    struct Source {
+        ID3D11Texture2D* texture = nullptr;  // only compared, never used: the view holds it
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+    };
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_;
     UINT width_ = 0, height_ = 0, levels_ = 1;
@@ -317,15 +427,18 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
     bool failed_ = false;
     bool coverage_ = false, coverageReady_ = false;
     bool freshMask_ = true;
-    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csExtents_, csRim_, csTrim_;
+    LensMask lens_;  // the mask's shape in lensRows_
+    Microsoft::WRL::ComPtr<ID3D11Buffer> lensRows_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> lensRowsSrv_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csFits_, csExtents_, csRim_, csTrim_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> maskConstants_, extents_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> extentsSrv_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> extentsUav_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_;
-    ID3D11Texture2D* sourceSeen_ = nullptr;  // only compared, never used: the views below hold the texture
+    Source sources_[kSources];
+    UINT nextSource_ = 0;
     DXGI_FORMAT rawFormat_ = DXGI_FORMAT_UNKNOWN;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sourceSrv_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;
 };
 
@@ -334,14 +447,16 @@ public:
     static constexpr int kSeamRows = 48;  // ROWS in the shaders
     static constexpr int kTintRows = 24;
     static constexpr int kGlowRows = 96;
-    // Rows, this frame's rows, clarity, vignette, join shift, strips, blur, tint, glow.
-    static constexpr int kSeamFloats = 3 * kSeamRows + 3 + 16 + 1 + 3 * kTintRows + 3 * kGlowRows;
+    static constexpr int kEdgeRows = 96;
+    // Rows, this frame's rows, clarity, vignette, join shift, strips, blur, tint, glow, edge.
+    static constexpr int kSeamFloats = 3 * kSeamRows + 3 + 16 + 1 + 3 * kTintRows + 3 * kGlowRows + kEdgeRows;
     // One eye's picture and where it looks.
     struct Eye {
         ID3D11ShaderResourceView* srv = nullptr;
         Mat3 fromOutput{};  // turns an output-camera ray into this eye's camera
         TanFov fov;
         float uMax = 1, vMax = 1;
+        const LensMask* lens = nullptr;  // the shape of the runtime's black mask in this eye's picture, if known
     };
     // The other eye, which fills what the main eye can't see.
     struct SecondEye : Eye {
@@ -385,6 +500,15 @@ StructuredBuffer<float> seamDepth : register(t2);  // [0, ROWS): inverse depth (
 #define TINT_ROWS 24
 #define GLOW (TINT + 3 * TINT_ROWS)                 // seamDepth[GLOW + 3 r + c]: what TintAt leaves at the join, in finer rows
 #define GLOW_ROWS 96
+#define EDGE (GLOW + 3 * GLOW_ROWS)                 // seamDepth[EDGE + r]: where the main eye's picture ends on the join's side
+#define EDGE_ROWS 96
+// How far in from its side the main eye's picture starts at height v, past the runtime's black mask, in its u. The mask
+// can be round, so this differs a lot by height (an Index: 0.05 in the middle, 0.2 near the top).
+float EdgeAt(float v) {
+    const float f = saturate(v) * EDGE_ROWS - 0.5;
+    const int a = clamp((int)floor(f), 0, EDGE_ROWS - 1), b = min(a + 1, EDGE_ROWS - 1);
+    return lerp(seamDepth[EDGE + a], seamDepth[EDGE + b], saturate(f - a));
+}
 // The join's depth at height v of the main eye, between the two nearest rows.
 float SeamDepthAt(float v) {
     const float f = saturate((v - rowSpan.x) / (rowSpan.y - rowSpan.x)) * ROWS - 0.5;
@@ -525,12 +649,14 @@ float4 ps_main(VsOut i) : SV_Target {
     const float evenMain = a > 0 ? Undo(a, uv) : 1, evenOther = a > 0 ? Undo(a, ouv) : 1;
     const bool undo = rowSpan.z > 0.5;
     const float undoMain = undo ? evenMain : 1, undoOther = undo ? evenOther : 1;
+    // How far in from the join's side of the main eye this is, and where its picture starts there.
+    const float inward = rowSpan.w > 0 ? 1 - uv.x : uv.x;
+    const float rim = seam.y > 0.5 && seam.w > 0.5 ? EdgeAt(uv.y) : 0;
     // What's left of the difference (the darkening isn't quite round, nor the same for every colour) is matched at the
     // join and let go of gradually, over a third of the main eye's width past it.
     float3 tint = 1;
     if (undo && seam.y > 0.5 && seam.w > 0.5 && mainAhead) {
-        const float past = rowSpan.w > 0 ? uv.x - 1 : -uv.x;
-        tint = exp(TintAt(uv.y) * (1 - smoothstep(0, 0.35, past)));
+        tint = exp(TintAt(uv.y) * (1 - smoothstep(0, 0.35, rim - inward)));
     }
     const bool coverMain = cover.x > 0.5, coverOther = cover.y > 0.5;
     // A point in a picture's mask counts as outside that picture: the other eye or the fill takes it.
@@ -539,8 +665,7 @@ float4 ps_main(VsOut i) : SV_Target {
     // little past the main eye's edge, so something across the join doesn't show blurred beside sharp.
     float otherLod = 0;
     if (blur.x > 0.5 && seam.w > 0.5) {
-        const float beyond = rowSpan.w > 0 ? uv.x - 1 : -uv.x;  // how far past the main eye's edge, on the join's side
-        otherLod = seamDepth[BLUR] * (1 - smoothstep(0, 0.12, beyond));
+        otherLod = seamDepth[BLUR] * (1 - smoothstep(0, 0.12, rim - inward));  // by how far past the main eye's edge
     }
     const float4 lookOther = inOther ? Look(other, ouv * otherUv.xy, otherLod, coverOther) : float4(0, 0, 0, 0);
     const bool seesMain = inMain && lookMain.a > 0.5, seesOther = inOther && lookOther.a > 0.5;
@@ -551,9 +676,12 @@ float4 ps_main(VsOut i) : SV_Target {
             // Hand over to the other eye across a narrow band at the main eye's edge, so there's no hard line.
             // Measured with the undoing: past a steep darkening at the main eye's very edge, the join starts further in.
             const float shift = seam.w > 0.5 ? seamDepth[VIGNETTE + 2] : 0;
-            const float edgeX = rowSpan.w > 0 ? min(uv.x, 1 - uv.x - shift) : min(uv.x - shift, 1 - uv.x);
+            const float joinEdge = inward - rim - shift;
+            const float edgeX = min(joinEdge, 1 - inward);
             const float edge = min(edgeX, min(uv.y, 1 - uv.y));
             float keep = smoothstep(0, seam.x, edge);
+            // The mask's edge can also run almost level, where the distance along the row says little.
+            if (coverMain) keep *= smoothstep(0.5, 0.95, Look(source, uv * uvMax.xy, 4, true).a);
             // The runtime's mask (what the lens can't show) is black, and blending into it would show as a dark bar
             // along the join. Both eyes see the same scene here, so where the main eye is much darker than the other,
             // hand over to the other eye. The comparison uses a light blur: a heavy one lets a black mask pixel next to
@@ -561,7 +689,6 @@ float4 ps_main(VsOut i) : SV_Target {
             // With coverage the mask is already left out, and what's left to cover is a picture that darkens toward the
             // join, so only that side counts: elsewhere a dark pixel is just a shadow, and handing it over would show
             // the other eye's shifted picture in it.
-            const float joinEdge = rowSpan.w > 0 ? 1 - uv.x - shift : uv.x - shift;
             const float3 glow = undo && seam.w > 0.5 ? GlowMatch(uv.y, joinEdge) : float3(1, 1, 1);
             const float near = 1 - smoothstep(2 * seam.x, 4 * seam.x, coverMain ? joinEdge : edge);
             if ((near > 0 || keep < 1) && seam.w > 0.5) {
@@ -622,18 +749,55 @@ cbuffer Seam : register(b0) {
     float4 ctl;       // x: start over, y: mip level compared, z: how fast the result follows, w: the join is lined up
     float4 vig;       // vignette: x: mip level compared, y: how fast it follows, zw: strengths below z are ignored,
                       // above w applied in full
-    float4 opts;      // yz: the main and other copies' alpha is coverage (picture 1, the runtime's mask 0)
+    float4 opts;      // yz: the main and other copies' alpha is coverage (picture 1, the runtime's mask 0),
+                      // x: the main copy's width in texels, w: how many rows of extents it has (0: none)
 };
 Texture2D mainTex : register(t0);
 Texture2D otherTex : register(t1);
+StructuredBuffer<float2> extents : register(t2);  // the main copy's: how far out its picture reaches
 SamplerState linearSampler : register(s0);
 // [0, ROWS): inverse depth per row, as drawn. [ROWS, 2 ROWS): this frame's answer per row. [2 ROWS, 3 ROWS): how
 // clear that answer was (0: no answer). [3 ROWS]: the vignette strength as drawn, [3 ROWS + 1]: as measured,
-// [3 ROWS + 2]: how far inward the join starts, then the strips' brightness (PROFILE).
+// [3 ROWS + 2]: how far inward the join starts, then the strips' brightness (PROFILE). Last, EDGE.
 RWStructuredBuffer<float> result : register(u0);
 #define CANDIDATES 64
 #define ROWS 48
 #define VIGNETTE (3 * ROWS)
+#define EDGE (3 * ROWS + 3 + 16 + 1 + 3 * 24 + 3 * 96)
+#define EDGE_ROWS 96
+// Where the main eye's picture starts on the join's side, past the runtime's black mask, in its u, by height. Everything
+// about the join is measured from there. A mask that was only learned from the picture can be wrong in a dark scene, so
+// that one counts for less.
+[numthreads(EDGE_ROWS, 1, 1)]
+void cs_edge(uint row : SV_GroupIndex) {
+    const uint rows = (uint)opts.w;
+    float sum = 0, n = 0;
+    if (rows > 0) {
+        const bool joinOnRight = mainUv.z > 0.5;
+        const float most = extents[2 * rows + 1].y > 0.5 ? 0.6 : 0.12;
+        for (uint r = row * rows / EDGE_ROWS; r < max((row + 1) * rows / EDGE_ROWS, row * rows / EDGE_ROWS + 1); ++r) {
+            const float2 e = extents[r], trimmed = extents[rows + 1 + r];
+            sum += clamp((joinOnRight ? opts.x - 1 - min(e.y, trimmed.y) : max(e.x, trimmed.x)) / opts.x, 0, most);
+            n += 1;
+        }
+    }
+    result[EDGE + row] = n > 0 ? sum / n : 0;
+}
+float EdgeAt(float v) {
+    const float f = saturate(v) * EDGE_ROWS - 0.5;
+    const int a = clamp((int)floor(f), 0, EDGE_ROWS - 1), b = min(a + 1, EDGE_ROWS - 1);
+    return lerp(result[EDGE + a], result[EDGE + b], saturate(f - a));
+}
+// The point of the main eye's picture that far in from where it starts, at height v.
+float2 FromEdge(float e, float v) {
+    e += EdgeAt(v);
+    return float2(mainUv.z > 0.5 ? 1 - e : e, v);
+}
+// A picture's colour with the mask left out, and how much of that spot is picture.
+float4 Seen(Texture2D tex, float2 uv, float lod, bool covered) {
+    const float4 s = tex.SampleLevel(linearSampler, uv, lod);
+    return covered ? float4(s.a > 1e-4 ? s.rgb / s.a : float3(0, 0, 0), s.a) : float4(s.rgb, 1);
+}
 groupshared float cost[CANDIDATES];
 // The game's own edge darkening (as measured and undone in the drawing): compared without it, since it darkens the two
 // eyes differently at the same point and would outweigh what's in the picture.
@@ -651,7 +815,9 @@ void cs_rows(uint id : SV_GroupIndex, uint3 group : SV_GroupID) {
     float total = 0, n = 0;
     for (int j = 0; j < 6; ++j) {
         for (int k = 0; k < 16; ++k) {
-            const float2 uv = float2(lerp(mainUv.z, mainUv.w, (k + 0.5) / 16), centre + halfSpan * ((j + 0.5) / 3 - 1));
+            // From where the picture starts, but not the outermost 3%: without a mask known there, it may be one.
+            const float v = centre + halfSpan * ((j + 0.5) / 3 - 1), start = max(EdgeAt(v) + 0.005, 0.03);
+            const float2 uv = FromEdge(start - EdgeAt(v) + 0.17 * (k + 0.5) / 16, v);
             const float3 ray = float3(lerp(mainTan.x, mainTan.y, uv.x), lerp(mainTan.z, mainTan.w, uv.y), -1);
             const float3 d = float3(dot(r0.xyz, ray), dot(r1.xyz, ray), dot(r2.xyz, ray)) + q * base.xyz;
             if (d.z > -1e-4) continue;
@@ -723,6 +889,8 @@ void cs_smooth(uint row : SV_GroupIndex) {
     result[row] = ctl.x > 0.5 ? target : lerp(previous, target, ctl.z);
 }
 
+)"
+                                         R"(
 // Some games darken each eye's picture toward its edges (Into the Radius 2: to about 0.6 at the middle of an edge).
 // Each eye is darkened around its own picture's centre, so at the join the two eyes differ in brightness and the other
 // eye's side shows as a lighter bar. Modelled as brightness exp(-a d^2), d the distance from the picture's centre (1 at
@@ -773,8 +941,9 @@ void cs_vignette(uint t : SV_GroupIndex) {
         const float2 tn = d.xy / -d.z;
         const float2 ouv = float2((tn.x - otherTan.x) / (otherTan.y - otherTan.x), (otherTan.z - tn.y) / (otherTan.z - otherTan.w));
         if (any(ouv < 0.04) || any(ouv > 0.96)) continue;
-        const float m = Luma(mainTex.SampleLevel(linearSampler, uv * mainUv.xy, vig.x).rgb);
-        const float o = Luma(otherTex.SampleLevel(linearSampler, ouv * otherUv.xy, vig.x).rgb);
+        const float4 ms = Seen(mainTex, uv * mainUv.xy, vig.x, opts.y > 0.5), os = Seen(otherTex, ouv * otherUv.xy, vig.x, opts.z > 0.5);
+        if (min(ms.a, os.a) < 0.5) continue;
+        const float m = Luma(ms.rgb), o = Luma(os.rgb);
         // Near the black mask a heavy blur is pulled down; a lighter look tells.
         const float m2 = Luma(mainTex.SampleLevel(linearSampler, uv * mainUv.xy, 2).rgb);
         const float o2 = Luma(otherTex.SampleLevel(linearSampler, ouv * otherUv.xy, 2).rgb);
@@ -815,12 +984,11 @@ void cs_vignette(uint t : SV_GroupIndex) {
     // also brighten noise, so instead the join moves inward past it: the main eye's brightness against the other's,
     // vignette undone, by distance from its edge on the join's side, averaged along the whole join and over time. The
     // join starts after the outermost strip that is clearly darker than the strips further in.
-    const bool joinOnRight = mainUv.z > 0.5;
     for (uint k = 0; k < (BINS * PROFILE_ROWS) / THREADS; ++k) {
         const uint i = t * ((BINS * PROFILE_ROWS) / THREADS) + k;
         profileLog[i] = 1e9;  // no sample
         const float e = (i % BINS + 0.5) * BIN;
-        const float2 uv = float2(joinOnRight ? 1 - e : e, 0.05 + 0.9 * (i / BINS + 0.5) / PROFILE_ROWS);
+        const float2 uv = FromEdge(e, 0.05 + 0.9 * (i / BINS + 0.5) / PROFILE_ROWS);
         const float3 ray = float3(lerp(mainTan.x, mainTan.y, uv.x), lerp(mainTan.z, mainTan.w, uv.y), -1);
         const float q = ctl.w > 0.5 ? result[clamp((int)(uv.y * ROWS), 0, ROWS - 1)] : 0;
         const float3 d = float3(dot(r0.xyz, ray), dot(r1.xyz, ray), dot(r2.xyz, ray)) + q * base.xyz;
@@ -829,8 +997,10 @@ void cs_vignette(uint t : SV_GroupIndex) {
         const float2 ouv = float2((tn.x - otherTan.x) / (otherTan.y - otherTan.x), (otherTan.z - tn.y) / (otherTan.z - otherTan.w));
         if (any(ouv < 0.02) || any(ouv > 0.98)) continue;
         const float2 dm = (uv - 0.5) * 2, dO = (ouv - 0.5) * 2;
-        const float m = Luma(mainTex.SampleLevel(linearSampler, uv * mainUv.xy, 3).rgb) * exp(applied * dot(dm, dm));
-        const float o = Luma(otherTex.SampleLevel(linearSampler, ouv * otherUv.xy, 3).rgb) * exp(applied * dot(dO, dO));
+        const float4 os = Seen(otherTex, ouv * otherUv.xy, 3, opts.z > 0.5);
+        if (os.a < 0.5) continue;
+        const float m = Luma(Seen(mainTex, uv * mainUv.xy, 3, opts.y > 0.5).rgb) * exp(applied * dot(dm, dm));
+        const float o = Luma(os.rgb) * exp(applied * dot(dO, dO));
         const float4 near = mainTex.SampleLevel(linearSampler, uv * mainUv.xy, 1);
         const float m1 = Luma(near.rgb);
         if (opts.y > 0.5 && near.a < 0.5) {  // left out of the picture (its dark rim, or the mask)
@@ -885,12 +1055,11 @@ groupshared float blurMain[BLUR_POINTS];
 groupshared float blurOther[BLUR_POINTS * LEVELS];
 [numthreads(BLUR_POINTS, 1, 1)]
 void cs_blur(uint t : SV_GroupIndex) {
-    const bool joinOnRight = mainUv.z > 0.5;
     blurMain[t] = 0;
     for (int l = 0; l < LEVELS; ++l) blurOther[t * LEVELS + l] = 0;
     // Four points across a strip just inside the edge (past the outermost bit, which touches the black mask), on 64 rows.
     const float e = 0.02 + 0.01 * (t % 4);
-    const float2 uv = float2(joinOnRight ? 1 - e : e, 0.05 + 0.9 * (t / 4 + 0.5) / 64);
+    const float2 uv = FromEdge(e, 0.05 + 0.9 * (t / 4 + 0.5) / 64);
     const float3 ray = float3(lerp(mainTan.x, mainTan.y, uv.x), lerp(mainTan.z, mainTan.w, uv.y), -1);
     const float q = ctl.w > 0.5 ? result[clamp((int)(uv.y * ROWS), 0, ROWS - 1)] : 0;
     const float3 d = float3(dot(r0.xyz, ray), dot(r1.xyz, ray), dot(r2.xyz, ray)) + q * base.xyz;
@@ -947,13 +1116,12 @@ groupshared float3 tintMain[TINT_ROWS];
 groupshared float3 tintOther[TINT_ROWS];
 [numthreads(TINT_ROWS, 1, 1)]
 void cs_tint(uint row : SV_GroupIndex) {
-    const bool joinOnRight = mainUv.z > 0.5;
     const float a = result[VIGNETTE], shift = result[VIGNETTE + 2];
     float3 sumMain = 0, sumOther = 0;
     for (int j = 0; j < 4; ++j) {
         for (int k = 0; k < 8; ++k) {
             const float e = shift + 0.005 + 0.04 * (k + 0.5) / 8;
-            const float2 uv = float2(joinOnRight ? 1 - e : e, (row + (j + 0.5) / 4) / TINT_ROWS);
+            const float2 uv = FromEdge(e, (row + (j + 0.5) / 4) / TINT_ROWS);
             const float3 ray = float3(lerp(mainTan.x, mainTan.y, uv.x), lerp(mainTan.z, mainTan.w, uv.y), -1);
             const float q = ctl.w > 0.5 ? result[clamp((int)(uv.y * ROWS), 0, ROWS - 1)] : 0;
             const float3 d = float3(dot(r0.xyz, ray), dot(r1.xyz, ray), dot(r2.xyz, ray)) + q * base.xyz;
@@ -990,7 +1158,6 @@ void cs_tint(uint row : SV_GroupIndex) {
 #define GLOW_ROWS 96
 [numthreads(1, 1, 1)]
 void cs_glow(uint3 id : SV_DispatchThreadID) {
-    const bool joinOnRight = mainUv.z > 0.5;
     const float a = result[VIGNETTE], shift = result[VIGNETTE + 2];
     float3 sumMain = 0, sumOther = 0;
     float used = 0;
@@ -1002,7 +1169,7 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
                                      float3(result[TINT + 3 * high], result[TINT + 3 * high + 1], result[TINT + 3 * high + 2]), saturate(t - low)));
         for (int k = 0; k < 8; ++k) {
             const float e = shift + 0.005 + 0.025 * (k + 0.5) / 8;
-            const float2 uv = float2(joinOnRight ? 1 - e : e, v);
+            const float2 uv = FromEdge(e, v);
             const float3 ray = float3(lerp(mainTan.x, mainTan.y, uv.x), lerp(mainTan.z, mainTan.w, uv.y), -1);
             const float q = ctl.w > 0.5 ? result[clamp((int)(uv.y * ROWS), 0, ROWS - 1)] : 0;
             const float3 d = float3(dot(r0.xyz, ray), dot(r1.xyz, ray), dot(r2.xyz, ray)) + q * base.xyz;
@@ -1027,9 +1194,10 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
 }
 )";
         using Microsoft::WRL::ComPtr;
-        ComPtr<ID3DBlob> vs, ps, csRows, csSmooth, csVignette, csBlur, csTint, csGlow, errors;
+        ComPtr<ID3DBlob> vs, ps, csEdge, csRows, csSmooth, csVignette, csBlur, csTint, csGlow, errors;
         if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "warp", nullptr, nullptr, "vs_main", "vs_5_0", 0, 0, &vs, &errors)) ||
             FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "warp", nullptr, nullptr, "ps_main", "ps_5_0", 0, 0, &ps, &errors)) ||
+            FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_edge", "cs_5_0", 0, 0, &csEdge, &errors)) ||
             FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_rows", "cs_5_0", 0, 0, &csRows, &errors)) ||
             FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_smooth", "cs_5_0", 0, 0, &csSmooth, &errors)) ||
             FAILED(D3DCompile(kSeamShader, sizeof(kSeamShader) - 1, "seam", nullptr, nullptr, "cs_vignette", "cs_5_0", 0, 0, &csVignette, &errors)) ||
@@ -1039,6 +1207,7 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
             return false;
         if (FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vs_)) ||
             FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &ps_)) ||
+            FAILED(device->CreateComputeShader(csEdge->GetBufferPointer(), csEdge->GetBufferSize(), nullptr, &csEdge_)) ||
             FAILED(device->CreateComputeShader(csRows->GetBufferPointer(), csRows->GetBufferSize(), nullptr, &csRows_)) ||
             FAILED(device->CreateComputeShader(csSmooth->GetBufferPointer(), csSmooth->GetBufferSize(), nullptr, &csSmooth_)) ||
             FAILED(device->CreateComputeShader(csVignette->GetBufferPointer(), csVignette->GetBufferSize(), nullptr, &csVignette_)) ||
@@ -1086,10 +1255,12 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
         Render(ctx, rtv, width, height, main, output, fillEdges, nullptr);
     }
 
-    // The main eye, plus optionally the other eye for what the main eye can't see.
+    // The main eye, plus optionally the other eye for what the main eye can't see. `sourcesRead` is called once nothing
+    // issued after it reads the eyes' own pictures: early if both were copied, else after drawing.
     void Render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv, UINT width, UINT height, const Eye& mainEye, const TanFov& output,
-                bool fillEdges, const SecondEye* second) {
+                bool fillEdges, const SecondEye* second, const std::function<void()>& sourcesRead = {}) {
         Constants c{};
+        bool allCopied = false;
         Eye main = mainEye;
         // The two eyes' lens masks differ. Switching the main eye swaps their FOVs, in the very frame it takes effect.
         if (std::fabs(main.fov.left - lastMainFov_.left) > 0.01f || std::fabs(main.fov.right - lastMainFov_.right) > 0.01f) {
@@ -1098,7 +1269,7 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
         }
         lastMainFov_ = main.fov;
         // Blurring and the seam search need mip chains, so both pictures are copied with mips then.
-        if ((fillEdges || second) && mainCopy_.Prepare(ctx, main.srv, main.uMax, main.vMax)) {
+        if ((fillEdges || second) && mainCopy_.Prepare(ctx, main.srv, main.uMax, main.vMax, main.lens)) {
             main.srv = mainCopy_.srv();  // the copy holds just the used area, so it's sampled whole
             main.uMax = main.vMax = 1.0f;
             c.fill[0] = fillEdges ? 1.0f : 0.0f;
@@ -1106,11 +1277,14 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
             c.fill[2] = static_cast<float>(mainCopy_.height());
             c.fill[3] = static_cast<float>(mainCopy_.levels() - 1);
             c.cover[0] = mainCopy_.coverage() ? 1.0f : 0.0f;
+            allCopied = true;
+        } else {
+            mainCopy_.ForgetSources();
         }
         ID3D11ShaderResourceView* otherSrv = nullptr;
         if (second && second->srv) {
             Eye o = *second;
-            if (otherCopy_.Prepare(ctx, o.srv, o.uMax, o.vMax)) {
+            if (otherCopy_.Prepare(ctx, o.srv, o.uMax, o.vMax, o.lens)) {
                 o.srv = otherCopy_.srv();
                 o.uMax = o.vMax = 1.0f;
                 c.otherUv[2] = static_cast<float>(otherCopy_.width());
@@ -1118,7 +1292,10 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
                 c.baseline[3] = static_cast<float>(otherCopy_.levels() - 1);
                 c.seam[3] = 1.0f;
                 c.cover[1] = otherCopy_.coverage() ? 1.0f : 0.0f;
+            } else {
+                allCopied = false;
             }
+            if (allCopied && sourcesRead) sourcesRead();
             otherSrv = o.srv;
             for (int r = 0; r < 3; ++r)
                 for (int k = 0; k < 3; ++k) c.orows[r][k] = o.fromOutput.m[r][k];
@@ -1141,6 +1318,8 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
             seamFresh_ = false;
         } else {
             seamFresh_ = true;  // start the search over when the other eye comes back
+            otherCopy_.ForgetSources();
+            if (allCopied && sourcesRead) sourcesRead();
         }
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1169,6 +1348,7 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
         ctx->Draw(3, 0);
         ID3D11ShaderResourceView* none[3] = {};
         ctx->PSSetShaderResources(0, 3, none);
+        if (!allCopied && sourcesRead) sourcesRead();
     }
 
     // The inverse depth (1/m) the join is currently drawn at (the median over its rows), read back from the GPU. For
@@ -1261,16 +1441,20 @@ private:
         s.vig[3] = 0.3f;
         s.opts[1] = main.srv == mainCopy_.srv() && mainCopy_.coverage() ? 1.0f : 0.0f;
         s.opts[2] = other.srv == otherCopy_.srv() && otherCopy_.coverage() ? 1.0f : 0.0f;
+        s.opts[0] = static_cast<float>(mainCopy_.width());
+        s.opts[3] = s.opts[1] > 0 ? static_cast<float>(mainCopy_.extentRows()) : 0.0f;
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(ctx->Map(seamConstants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
         std::memcpy(mapped.pData, &s, sizeof(s));
         ctx->Unmap(seamConstants_.Get(), 0);
 
         ctx->CSSetConstantBuffers(0, 1, seamConstants_.GetAddressOf());
-        ID3D11ShaderResourceView* views[2] = {main.srv, other.srv};
-        ctx->CSSetShaderResources(0, 2, views);
+        ID3D11ShaderResourceView* views[3] = {main.srv, other.srv, s.opts[3] > 0 ? mainCopy_.extents() : nullptr};
+        ctx->CSSetShaderResources(0, 3, views);
         ctx->CSSetSamplers(0, 1, sampler_.GetAddressOf());
         ctx->CSSetUnorderedAccessViews(0, 1, seamDepthUav_.GetAddressOf(), nullptr);
+        ctx->CSSetShader(csEdge_.Get(), nullptr, 0);
+        ctx->Dispatch(1, 1, 1);
         if (second.alignSeam) {
             ctx->CSSetShader(csRows_.Get(), nullptr, 0);
             ctx->Dispatch(kSeamRows, 1, 1);
@@ -1291,9 +1475,9 @@ private:
             ctx->Dispatch(1, 1, 1);
         }
         ID3D11UnorderedAccessView* noUav = nullptr;
-        ID3D11ShaderResourceView* noViews[2] = {};
+        ID3D11ShaderResourceView* noViews[3] = {};
         ctx->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
-        ctx->CSSetShaderResources(0, 2, noViews);
+        ctx->CSSetShaderResources(0, 3, noViews);
         ctx->CSSetShader(nullptr, nullptr, 0);
     }
 
@@ -1325,6 +1509,7 @@ private:
     };
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csEdge_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csRows_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csSmooth_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csVignette_;

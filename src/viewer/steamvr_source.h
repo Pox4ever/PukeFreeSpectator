@@ -21,6 +21,7 @@
 
 #include "../common/shared.h"
 #include "../common/stabilizer.h"
+#include "lens_mask.h"
 
 namespace pox {
 
@@ -60,6 +61,24 @@ public:
 
     // Counts connections, so a caller can do something once per connection.
     int Connections() const { return connections_; }
+    // The part of an eye's picture that the headset's lenses can't show, which most games leave black. Asked once per
+    // connection, and kept after it: it's the same headset. Empty if SteamVR has none.
+    const LensMask& Lens(int eye) {
+        const uint64_t now = GetTickCount64();
+        if (system_ && lensOn_ != connections_ && now >= nextLensMs_) {
+            nextLensMs_ = now + 2000;
+            LensMask found[2];
+            for (int e = 0; e < 2; ++e) {
+                const vr::HiddenAreaMesh_t mesh = system_->GetHiddenAreaMesh(e == 0 ? vr::Eye_Left : vr::Eye_Right);
+                if (mesh.pVertexData) found[e] = LensMaskFrom(mesh.pVertexData->v, mesh.unTriangleCount);
+            }
+            if (!found[0].reach.empty() && !found[1].reach.empty()) {
+                for (int e = 0; e < 2; ++e) lens_[e] = std::move(found[e]);
+                lensOn_ = connections_;
+            }
+        }
+        return lens_[eye];
+    }
     // SteamVR asked its apps to quit, since the last call.
     bool TakeQuit() { return std::exchange(quit_, false); }
     // Answers SteamVR's events while connected, such as its request to quit.
@@ -384,6 +403,9 @@ private:
     vr::VROverlayHandle_t overlay_ = vr::k_ulOverlayHandleInvalid;
     bool overlayShown_ = false;
     int connections_ = 0;
+    LensMask lens_[2];
+    int lensOn_ = 0;  // the connection they were asked on
+    uint64_t nextLensMs_ = 0;
     bool quit_ = false;
     Mirror mirrors_[2];
     ID3D11Device* device_ = nullptr;

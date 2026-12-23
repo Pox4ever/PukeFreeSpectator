@@ -33,7 +33,7 @@ namespace pox {
 enum class PanelCmd {
     None, Preset, EditCopy, DeletePreset, Eye, BothEyes, AlignSeam, UndoVignette, Upright, Symmetric, Gamma, FillEdges,
     Compositor, ShowOverlays, MirrorFallback, OutputSize, Fullscreen, Slider, BackToDefaults, SavePreset, Closed,
-    GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom, MatchBlur, ResetGame, Tab, Resized,
+    GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom, MatchBlur, ResetGame, Tab, Resized, FrameRate,
 };
 
 struct PanelState {
@@ -68,6 +68,8 @@ struct PanelState {
     bool compositor = false, showOverlays = false, mirrorFallback = false, fullscreen = false, startWithSteamVR = false;
     std::vector<Choice> outputSizes;
     int outputSize = 0;
+    std::vector<Choice> frameRates;  // the first is for no limit
+    int frameRate = 0;
     bool operator==(const PanelState&) const = default;
 };
 
@@ -258,13 +260,17 @@ private:
             case PanelCmd::OutputSize:
                 if (first) return {L"The picture is as big as you make the window.", L"Fine for watching on your own screen."};
                 return {L"Always draws at this size, so that OBS gets a steady picture, and sizes the window to match.", L"The size you stream or record at."};
+            case PanelCmd::FrameRate:
+                if (first) return {L"Draws every picture the game makes. Takes the most from the graphics card.", L"Only for watching on a screen faster than 60 Hz. For a 60 fps stream, 60."};
+                return {L"Draws at most this many pictures a second, evenly spaced. Fewer leaves more of the graphics card for the game.",
+                        L"The frame rate you stream or record at, so 60 for most."};
             case PanelCmd::Compositor: return {L"Captures games that don't use OpenXR too, without menus or overlays in the picture.", L"On."};
             case PanelCmd::ShowOverlays: return {L"Shows SteamVR's own mirror instead, with its menus and overlays. It can't be steadied well.", L"Off, unless viewers should see the overlays."};
             case PanelCmd::MirrorFallback: return {L"Uses SteamVR's mirror when a game can't be captured directly. It can't be steadied well.", L"On only if a game shows no picture otherwise."};
             case PanelCmd::StartWithSteamVR: return {L"SteamVR opens this viewer when it starts.", L"On, so you can't forget it."};
             case PanelCmd::Tab:
                 if (first) return {L"How the picture looks. These settings can be different for each game.", L""};
-                return {L"Your main eye, the output size and the capture. The same for every game.", L""};
+                return {L"Your main eye, the output size, the frame rate and the capture. The same for every game.", L""};
             default: return {};
         }
     }
@@ -343,6 +349,9 @@ private:
             close(12);
             open(L"Output size");
             choices(state_.outputSizes, state_.outputSize, PanelCmd::OutputSize, static_cast<int>(std::max<size_t>(1, state_.outputSizes.size())));
+            close(12);
+            open(L"Frame rate");
+            choices(state_.frameRates, state_.frameRate, PanelCmd::FrameRate, static_cast<int>(std::max<size_t>(1, state_.frameRates.size())));
             close(12);
             open(L"Capture");
             y -= 4;

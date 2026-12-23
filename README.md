@@ -5,8 +5,8 @@
 A stabilized spectator view of a VR game in a desktop window: smooth like a camera instead of shaking with the player's
 head, without SteamVR's overlays. For streaming and recording with OBS. Automatic: no per-game setup.
 
-**Status:** works on a Quest 3 through Virtual Desktop and SteamVR. **Valve Index is the next target and hasn't been
-tried yet.**
+**Status:** works on a Quest 3 through Virtual Desktop and SteamVR. On a **Valve Index**, OpenXR games work; Blade &
+Sorcery (OpenVR) is captured too, but how steady it looks is still to be checked.
 
 <p>
   <img src="docs/images/panel.png" width="300" alt="The controls panel while a game runs, with that game's own settings">
@@ -35,7 +35,7 @@ a preset and adjusted with the sliders.*
   undone. For games that draw their eyes' edges blurred, "Match the blur at the join" softens the other eye there too.
 - **Settings per game**, kept apart from the general ones, and shareable as text (Copy / Paste). Some games come with
   ready-made settings in [`profiles`](profiles/README.md).
-- **For OBS:** a fixed output size (720p, 1080p, 1440p), blur-filled black edges when the player turns fast, and a
+- **For OBS:** a fixed output size (720p, 1080p, 1440p), a frame rate limit (60 to start with), blur-filled black edges when the player turns fast, and a
   fullscreen mode. It can open and close with SteamVR.
 
 ## Use
@@ -43,7 +43,8 @@ a preset and adjusted with the sliders.*
 1. Install (see below) and start PukeFreeSpectator.
 2. Start SteamVR and a game.
 3. In OBS, add a Window Capture of the PukeFreeSpectator window, with the capture method "Windows 10 (1903 and up)".
-   While no game is running it's see-through, so whatever is below it in OBS shows.
+   While no game is running it's see-through, so whatever is below it in OBS shows. You can minimize the window: OBS keeps
+   getting the picture.
 
 The panel's "View" tab is about the picture and can differ per game; "App" is the same for all games. Hold the mouse over
 a setting to see what it does and what to pick. The panel can be resized, and scrolls if it's too small.
@@ -73,9 +74,11 @@ cd PukeFreeSpectator
 .\build\test_stabilizer.exe
 .\build\test_e2e.exe .\build\pox_layer.dll
 .\build\driver_test\test_capture_driver.exe .\build\capture_driver\poxcapture\bin\win64\driver_poxcapture.dll
+.\build\test_minimize.exe
 ```
 
-Each test ends with "all passed". They need a real graphics card, but no headset and no SteamVR. After changing the
+Each test ends with "all passed". They need a real graphics card, but no headset and no SteamVR. The last one shows a
+viewer window for about 15 seconds. After changing the
 controls panel, also run `tests\test_panel.ps1`: it clicks through the panel and saves pictures of it.
 
 ## Run it without the zip

@@ -32,7 +32,7 @@ public static class U {
 "@
 [U]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 $env:POX_VIEWER_TEST_DIR = $Settings; $env:POX_CAPTURE_TEST_SUFFIX = '.paneltest';
-$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur','ResetGame','Tab','Resized') { $cmd[$n] = $i; $i++ }
+$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur','ResetGame','Tab','Resized','FrameRate') { $cmd[$n] = $i; $i++ }
 $script:fail = 0
 $checkProfiles = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'test_profiles.ps1'
 function Win($class) { $h = [IntPtr]::Zero; while (($h = [U]::FindWindowExW([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) { $q = 0; [U]::GetWindowThreadProcessId($h, [ref]$q) | Out-Null; if ($q -eq $script:p.Id) { return $h } } }
@@ -59,6 +59,9 @@ foreach ($n in $names.Keys) { Check "$n flipped ($($before[$n]) -> $(Ini $names[
 "-- presets, eye, output size"
 Start-It
 Click 'Eye' 1 | Out-Null; Click 'OutputSize' 2 | Out-Null; Click 'Preset' 2 | Out-Null; Stop-It
+Check "frame rate starts at 60: $(Ini frameRate)" ((Ini 'frameRate') -eq '60')
+Start-It; Click 'FrameRate' 3 | Out-Null; Stop-It; Check "frame rate is $(Ini frameRate)" ((Ini 'frameRate') -eq '120')
+Start-It; Click 'FrameRate' 0 | Out-Null; Stop-It; Check "no limit is $(Ini frameRate)" ((Ini 'frameRate') -eq '0')
 Check "eye is $(Ini eye)" ((Ini 'eye') -eq '1'); Check "outputSize is $(Ini outputSize)" ((Ini 'outputSize') -eq '2'); Check "preset is $(Ini presetName)" ((Ini 'presetName') -eq 'Wide')
 "-- Custom: sliders, save, delete"
 Start-It
@@ -117,8 +120,8 @@ foreach ($n in 'SavePreset', 'BackToDefaults') { Check "$n has a tip" ((Tip $n) 
 Tip 'Symmetric' | Out-Null; Shot 'tip_symmetric'; Tip 'Slider' 3 | Out-Null; Shot 'tip_crop'
 Click 'Tab' 1 | Out-Null; Check 'and the other way round' ((Where-Is 'Compositor' 0) -ne -1 -and (Where-Is 'Gamma' 0) -eq -1); Shot 'app'
 foreach ($n in 'Compositor', 'ShowOverlays', 'MirrorFallback', 'StartWithSteamVR') { Check "$n has a tip with a suggestion" ((Tip $n) -eq 2) }
-0..1 | ForEach-Object { Check "eye $_ too" ((Tip 'Eye' $_) -eq 2) }; 0..3 | ForEach-Object { Check "output size $_ too" ((Tip 'OutputSize' $_) -eq 2) }
-Tip 'Compositor' | Out-Null; Shot 'tip_app'
+0..1 | ForEach-Object { Check "eye $_ too" ((Tip 'Eye' $_) -eq 2) }; 0..3 | ForEach-Object { Check "output size $_ too" ((Tip 'OutputSize' $_) -eq 2); Check "frame rate $_ too" ((Tip 'FrameRate' $_) -eq 2) }
+Tip 'Compositor' | Out-Null; Shot 'tip_app'; Tip 'FrameRate' 2 | Out-Null; Shot 'tip_framerate'
 Click 'Tab' 0 | Out-Null; Stop-It
 Start-It; Key 0x09; Key 0x09; $soon = Tip 'None'; Start-Sleep -Milliseconds 900
 Check 'a tip comes up by itself, after a moment' ($soon -eq 0 -and (Tip 'None') -eq 1)

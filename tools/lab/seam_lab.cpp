@@ -1,5 +1,5 @@
 // Join lab. "grab <dir> <count> <ms>": saves live frame pairs at full size with their info, acting as the viewer
-// (right eye main, both eyes). "render <dir> <n> <out.png> [yawDeg] [zoom]": draws the viewer's output for a saved pair
+// (right eye main, both eyes). "render <dir> <n> <out.png> [yawDeg] [zoom] [wide|strong|mild]": draws the viewer's output for a saved pair
 // with the current WarpRenderer, view turned by yawDeg (moves the join), zoom > 1 narrows the output around the join.
 #define NOMINMAX
 #include <windows.h>
@@ -59,6 +59,7 @@ static bool SaveRaw(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11ShaderRes
     return true;
 }
 
+static uint8_t g_atLeast = 0;  // for LoadRaw: no 8-bit colour darker than this
 static ComPtr<ID3D11ShaderResourceView> LoadRaw(ID3D11Device* dev, const std::wstring& path, const D3D11_TEXTURE2D_DESC& desc, DXGI_FORMAT view, bool flip = false) {
     std::vector<uint8_t> data(static_cast<size_t>(desc.Width) * desc.Height * Bpp(desc.Format));
     FILE* f = nullptr;
@@ -76,6 +77,9 @@ static ComPtr<ID3D11ShaderResourceView> LoadRaw(ID3D11Device* dev, const std::ws
                 memcpy(px.data(), pa, bpp); memcpy(pa, pb, bpp); memcpy(pb, px.data(), bpp);
             }
     }
+    if (Bpp(desc.Format) == 4)
+        for (size_t i = 0; i < data.size(); ++i)
+            if (i % 4 != 3) data[i] = std::max(data[i], g_atLeast);
     D3D11_TEXTURE2D_DESC d = desc;
     d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE; d.MiscFlags = 0; d.CPUAccessFlags = 0; d.MipLevels = 1;
     const D3D11_SUBRESOURCE_DATA init{data.data(), d.Width * Bpp(d.Format), 0};
@@ -259,6 +263,19 @@ static int Render(const std::wstring& dir, int n, const std::wstring& out, float
     second.srv = otherSrv.Get();
     second.fov = {o.tanLeft, o.tanRight, o.tanUp, o.tanDown};
     second.uMax = o.uMax; second.vMax = o.vMax;
+    // mask0.bin and mask1.bin beside the frames: SteamVR's lens mask per eye (see lens_mask.h). POX_LAB_NOMASK=1: ignore them.
+    pox::LensMask lens[2];
+    const bool mainIsRight = std::fabs(main.fov.left) < std::fabs(main.fov.right);
+    for (int e = 0; e < 2 && !GetEnvironmentVariableW(L"POX_LAB_NOMASK", nullptr, 0); ++e) {
+        FILE* mf = nullptr;
+        _wfopen_s(&mf, (dir + L"\\mask" + std::to_wstring(e) + L".bin").c_str(), L"rb");
+        if (!mf) continue;
+        lens[e].reach.resize(2 * pox::LensMask::kRows);
+        if (fread(lens[e].reach.data(), sizeof(float), lens[e].reach.size(), mf) != lens[e].reach.size()) lens[e].reach.clear();
+        fclose(mf);
+    }
+    main.lens = &lens[mainIsRight ? 1 : 0];
+    second.lens = &lens[mainIsRight ? 0 : 1];
     second.alignSeam = GetEnvironmentVariableW(L"POX_LAB_NOALIGN", nullptr, 0) == 0;  // POX_LAB_NOALIGN=1: line-up off
     second.undoVignette = GetEnvironmentVariableW(L"POX_LAB_NOUNDO", nullptr, 0) == 0;  // POX_LAB_NOUNDO=1: leave the edge darkening
     second.matchBlur = GetEnvironmentVariableW(L"POX_LAB_MATCHBLUR", nullptr, 0) > 0;  // POX_LAB_MATCHBLUR=1: match the blur at the join
@@ -271,9 +288,22 @@ static int Render(const std::wstring& dir, int n, const std::wstring& out, float
         const float hw = 0.5f * (outFov.right - outFov.left) / zoom, hh = 0.5f * (outFov.up - outFov.down) / zoom;
         outFov = {cx - hw, cx + hw, cy + hh, cy - hh};
     }
-    // POX_LAB_SINGLE=1 draws the main eye alone. 400 frames: the vignette is followed over about a second.
+    // POX_LAB_SINGLE=1 draws the main eye alone, with POX_LAB_FILL=1 also with the blur fill. 400 frames: the vignette is followed over about a second.
     const bool single = GetEnvironmentVariableW(L"POX_LAB_SINGLE", nullptr, 0) > 0;
-    for (int i = 0; i < 400; ++i) warp.Render(ctx.Get(), rtv.Get(), W, H, main, outFov, !single, single ? nullptr : &second);
+    // POX_LAB_LEAK=1 starts with a frame in which a faint glow covers the black mask too, as a light near it does.
+    if (GetEnvironmentVariableW(L"POX_LAB_LEAK", nullptr, 0) > 0) {
+        g_atLeast = 2;
+        pox::WarpRenderer::Eye leakyMain = main;
+        pox::WarpRenderer::SecondEye leakySecond = second;
+        const auto a = LoadRaw(dev.Get(), base + (swap ? L"_other.raw" : L"_main.raw"), s.desc, s.viewFormat, mirror);
+        const auto b = LoadRaw(dev.Get(), base + (swap ? L"_main.raw" : L"_other.raw"), s.desc, s.viewFormat, mirror);
+        g_atLeast = 0;
+        leakyMain.lens = leakySecond.lens = nullptr;  // as in the viewer, which draws before SteamVR has told it the shape
+        leakyMain.srv = a.Get();
+        leakySecond.srv = b.Get();
+        warp.Render(ctx.Get(), rtv.Get(), W, H, leakyMain, outFov, true, &leakySecond);
+    }
+    for (int i = 0; i < 400; ++i) warp.Render(ctx.Get(), rtv.Get(), W, H, main, outFov, !single || GetEnvironmentVariableW(L"POX_LAB_FILL", nullptr, 0) > 0, single ? nullptr : &second);
     float undone = 0, measured = 0, shift = 0, strips[16] = {};
     warp.ReadVignette(ctx.Get(), &undone, &measured, &shift, strips);
     printf("vignette measured %.3f, undone %.3f, join moved in %.3f\n", measured, undone, shift);
@@ -301,7 +331,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc >= 5 && std::wstring(argv[1]) == L"grab") return Grab(argv[2], _wtoi(argv[3]), _wtoi(argv[4]));
     if (argc >= 5 && std::wstring(argv[1]) == L"render")
         return Render(argv[2], _wtoi(argv[3]), argv[4], argc > 5 ? static_cast<float>(_wtof(argv[5])) : 0.0f, argc > 6 ? static_cast<float>(_wtof(argv[6])) : 1.0f,
-                      argc > 7 && std::wstring(argv[7]) == L"strong" ? pox::Preset::Strong : pox::Preset::Wide);
+                      argc <= 7 ? pox::Preset::Wide : std::wstring(argv[7]) == L"strong" ? pox::Preset::Strong : std::wstring(argv[7]) == L"mild" ? pox::Preset::Mild : pox::Preset::Wide);
     puts("usage: seam_lab grab <dir> <count> <ms> | render <dir> <n> <out.png> [yawDeg] [zoom] [strong]");
     return 2;
 }

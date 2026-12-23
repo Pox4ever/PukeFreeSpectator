@@ -255,18 +255,67 @@ first and 38 MB for the second. So the viewer itself takes about 480 MB, and eve
 It grows with the render size: about 12.7 pictures plus 80 MB. Calculated for 2016x2240 per eye: about 300 MB. Without
 "Other eye fills the side" the picture part halves.
 
-What could be saved without changing the picture (nothing built yet):
+What could be saved without changing the picture:
 
-1. **Skip the reader's own copies: 172 MB, and one full copy per eye less per frame.** The viewer draws each picture
-   once, so `MipCopy` can read the shared picture directly. The slot then stays claimed (`viewerReadingSlot`) until the
-   graphics card has made that copy. The own copies stay for when no `MipCopy` is made: one eye without blur-fill, or a
-   format that can't have smaller versions. `capture_probe` and `seam_lab` use the reader too. Do this one first.
+1. **Skip the reader's own copies: 172 MB, and one full copy per eye less per frame. Built (2026-12-23), so the table's
+   second row is gone** and it's about 10.7 pictures now. The viewer reads the shared pictures directly, and the slot stays
+   claimed (`viewerReadingSlot`) until the graphics card is through with them. `capture_probe`, `seam_lab` and the tests
+   still get copies. Measured with a fake game: 135 MB instead of 151 at 1440x1440 per eye, 368 instead of 427 at
+   2740x2740. The viewer also sleeps while it waits for the graphics card now, but no clear processor saving was measured:
+   2.5-4.1% of a core instead of 5.6-14.4% at the small size, 5.9-7.2% instead of 1.2-5.5% at the big one. Graphics card use
+   is the same (7.4% and 7.7%). In Blade & Sorcery on an Index at 116 pictures a second the viewer took about 20% of an
+   RTX 3080 Ti; with the frame rate limit (section 9) it takes 9%.
 2. **Three shared slots instead of four: another 172 MB.** Riskier: every source and the viewer must agree on it
    (a new protocol version), and with a stuck fence the reader needs the frame from three frames ago.
 3. **Copy only the strip of the other eye that's shown.** Could save the most, but the mask, darkening and join
    measurements use more of that picture than is shown. Needs its own investigation.
 
 Not worth doing: capturing at a lower size. That does change the picture.
+
+## 9. Frame rate limit (built 2026-12-23)
+
+"Frame rate" on the App tab: no limit, 30, 60 (the default) or 120 pictures a second. `FrameLimiter` divides time into turns
+and draws the newest picture at the start of each. In Blade & Sorcery (116 a second) it brought the viewer from 20.8% to
+9.1% of the graphics card. With a fake game making 120 a second: 6% at 60, 12-13% at 120 and without a limit.
+
+What a 60 fps recording gets was measured with a game that colours every frame differently, on a 165 Hz screen. "Repeated"
+is how many of the recording's frames show the same picture as the one before:
+
+| Recorded as | No limit | 60 | 120 |
+| --- | --- | --- | --- |
+| OBS 33.0.3 does with Window Capture | 15.8% | 17.8% | 14.0% |
+| OBS's newest source does (`MinUpdateInterval`, not released yet) | 3.7% | 16.9% | 4.0% |
+| Game Capture (calculated from when the viewer draws, not recorded) | 0.8% | 1.2% | 0.4% |
+
+So with today's OBS the limit hardly matters: Windows hands over about 50 pictures a second whatever the viewer does, since it
+keeps 1/60 s between them and that rounds up to 3 refreshes of the screen. Once OBS has the newer way, 120 will record
+smoother than 60, for twice the graphics card use: look at the default again then. Not tried: a real OBS recording, Game
+Capture, and a 60 or 120 Hz screen.
+
+## 10. Dark sides on a Valve Index (fixed 2026-12-23, seen live with one eye, not yet with both)
+
+In Blade & Sorcery the sides showed black patches and a hard, angled edge between the eyes, worse with "Undo the game's edge
+darkening" on. The game doesn't darken its edges (measured 0.00 to 0.03). Two causes:
+
+- **Glow in the mask.** The game draws light glows over the black lens mask too: 1 to 3 of 255, up to 20 beside a light. The
+  mask was learned as "never lit", so those parts passed for picture and were shown as black.
+- **A round mask.** The Index's mask covers 23% of each picture and starts at 5% of the width in the middle, far more in the
+  corners. The join, its depth search, brightness match and blending were all measured from a straight side, so near the
+  corners they looked at black. "Undo" also matches brightness by distance from that side, hence worse with it on.
+
+Now SteamVR's own shape of the mask is used (it matched the pictures within 0.15% of the width), and the join follows its
+edge. `TestRoundLensMask`: the largest step between neighbouring pixels went from 120-156 of 255 to 3 at most, and a game that
+draws no mask looks exactly as before.
+
+The first version passed every test and still failed live, in two ways. It stopped using the shape once 1% of the mask was
+clearly lit, and a torch just past the lens edge lit more than that: filled one moment, black two seconds later. It now
+compares the brightness on both sides of the edge, and needs a second of the same answer to change its mind. And the shape
+was only passed on with "Other eye fills the side" on, so with one eye the blur fill left the sides black. The test now has a
+torch behind the mask, and one eye as well as both, turned either way; the first version fails 7 of its checks.
+
+To repeat it on saved frames: put `mask0.bin` and `mask1.bin` (left and right eye, 512 pairs of floats, see `lens_mask.h`)
+beside them for `seam_lab render`. `POX_LAB_NOMASK=1` ignores them, and `POX_LAB_LEAK=1` starts with a frame that has light in
+the mask, which is what brings the fault out.
 
 ### Optional
 

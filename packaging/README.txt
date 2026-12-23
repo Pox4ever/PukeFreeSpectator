@@ -56,6 +56,9 @@ to use settings you got, copy their text and press "Paste".
 OBS: add a "Window Capture" of the PukeFreeSpectator window, with capture method "Windows 10 (1903 and up)".
 While no game is running, the window is see-through, on your screen and in OBS: put a picture or a "be right back" scene
 below it in OBS's source list, and that shows instead. In fullscreen the window stays black.
+You can minimize the window: OBS keeps getting the picture. Click it on the taskbar to bring it back.
+"Frame rate" on the panel's "App" tab is the most pictures drawn a second. Set it to what you stream or record at; it starts
+at 60. "No limit" takes about twice as much from the graphics card, and is only for watching on a fast screen.
 "Game Capture" works too; there, tick "Allow Transparency" for the same effect.
 
 

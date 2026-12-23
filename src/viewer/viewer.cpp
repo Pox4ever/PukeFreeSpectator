@@ -13,6 +13,7 @@
 #include <windows.h>
 
 #include <d3d11_4.h>
+#include <dwmapi.h>
 #include <dxgi1_6.h>
 #include <shlobj.h>
 #include <wrl/client.h>
@@ -30,6 +31,7 @@
 #include "../compositor/load_into_compositor.h"
 #include "capture_reader.h"
 #include "clipboard.h"
+#include "frame_limiter.h"
 #include "game_profiles.h"
 #include "panel.h"
 #include "rtss_guard.h"
@@ -53,6 +55,19 @@ struct OutputSize {
 // A fixed size gives OBS a constant picture, whatever size the window is.
 constexpr OutputSize kOutputSizes[] = {{L"Window", 0, 0}, {L"720p", 1280, 720}, {L"1080p", 1920, 1080}, {L"1440p", 2560, 1440}};
 constexpr int kOutputSizeCount = static_cast<int>(sizeof(kOutputSizes) / sizeof(kOutputSizes[0]));
+
+// The most pictures drawn a second. The first is for no limit.
+struct FrameRate {
+    const wchar_t* name;
+    int perSecond;
+};
+constexpr FrameRate kFrameRates[] = {{L"No limit", 0}, {L"30", 30}, {L"60", 60}, {L"120", 120}};
+constexpr int kFrameRateCount = static_cast<int>(sizeof(kFrameRates) / sizeof(kFrameRates[0]));
+int FrameRateIndex(int perSecond) {
+    for (int i = 0; i < kFrameRateCount; ++i)
+        if (kFrameRates[i].perSecond == perSecond) return i;
+    return -1;
+}
 
 struct NamedPreset {
     std::wstring name;
@@ -92,6 +107,7 @@ struct Settings : pox::GameLook {
     bool panelVisible = true;
     int panelWidth = 0, panelHeight = 0;  // the controls panel's, if the player sized it
     int outputSize = 0;
+    int frameRate = 60;  // one of kFrameRates
     int eye = 0;  // the main (dominant) eye
     pox::MirrorPoseMode poseMode = pox::MirrorPoseMode::RenderPose;
 };
@@ -117,6 +133,7 @@ Settings LoadSettings() {
     s.panelWidth = std::max(0, read(L"panelWidth", 0));
     s.panelHeight = std::max(0, read(L"panelHeight", 0));
     s.outputSize = std::clamp(read(L"outputSize", s.outputSize), 0, kOutputSizeCount - 1);
+    if (const int rate = read(L"frameRate", s.frameRate); FrameRateIndex(rate) >= 0) s.frameRate = rate;
     s.eye = read(L"eye", s.eye) ? 1 : 0;
     s.poseMode = read(L"mirrorPoseLatest", 0) ? pox::MirrorPoseMode::Latest : pox::MirrorPoseMode::RenderPose;
     return s;
@@ -133,6 +150,7 @@ pox::IniLines SettingsLines(const Settings& s) {
     add(L"panelWidth", s.panelWidth);
     add(L"panelHeight", s.panelHeight);
     add(L"outputSize", s.outputSize);
+    add(L"frameRate", s.frameRate);
     add(L"eye", s.eye);
     add(L"mirrorPoseLatest", s.poseMode == pox::MirrorPoseMode::Latest);
     return out;
@@ -267,10 +285,11 @@ public:
             InterlockedExchange(&h->requestedEye, settings.eye);
             InterlockedExchange(&h->requestBothEyes, settings.bothEyes ? 1 : 0);
             rtssGuard_.Tick();
-            if (source_ != Source::Mirror) WaitForSingleObject(mapping_.event(), 16);
-            else Sleep(1);  // mirror frames have no event to wait on
             LoadCompositorCapture();
             TrackGame();
+            limiter_.Wait(settings.frameRate);
+            if (source_ != Source::Mirror) WaitForSingleObject(mapping_.event(), 16);
+            else Sleep(1);  // mirror frames have no event to wait on
             RenderLatest();
         }
         SaveChanges();
@@ -593,6 +612,8 @@ private:
         s.fullscreen = fullscreen_;
         for (const OutputSize& o : kOutputSizes) s.outputSizes.push_back({o.name, L""});
         s.outputSize = settings.outputSize;
+        for (const FrameRate& r : kFrameRates) s.frameRates.push_back({r.name, L""});
+        s.frameRate = FrameRateIndex(settings.frameRate);
         panel_.Set(std::move(s));
     }
 
@@ -700,6 +721,7 @@ private:
                 registeredOn_ = 0;  // tell SteamVR
                 break;
             case Cmd::OutputSize: SetOutputSize(index); break;
+            case Cmd::FrameRate: settings.frameRate = kFrameRates[std::clamp(index, 0, kFrameRateCount - 1)].perSecond; break;
             case Cmd::GameSettings: SetGameSettings(on); break;
             case Cmd::CopyGame: CopyGameSettings(); return;
             case Cmd::PasteGame: PasteGameSettings(); return;
@@ -903,11 +925,16 @@ private:
         pox::FrameInfo info{};
         ID3D11ShaderResourceView* srv = nullptr;
         ID3D11ShaderResourceView* otherSrv = nullptr;
+        // The pictures are the game's side's own, on loan until they're drawn: give them back however this ends.
+        struct Loan {
+            pox::CaptureReader& reader;
+            ~Loan() { reader.Release(); }
+        } loan{reader_};
 
         if (useLayer) {
             if (!EnsureDevice(h->adapterLuid)) return;
             pox::CaptureReader::Frame frame{};
-            if (!reader_.Next(h, &frame)) return;
+            if (!reader_.Acquire(h, &frame)) return;
             SetSource(Source::Layer);
             if (h->producerPid != producerPid_) {  // say which source it is: the driver, the compositor DLL or a game
                 producerPid_ = h->producerPid;
@@ -947,6 +974,7 @@ private:
             if (info.hasOther) otherSrv = frame.otherSrv;
         }
         if (!EnsureTarget() || width_ == 0 || height_ == 0) return;
+        limiter_.Drawing();
         cleared_ = false;
 
         const pox::Quat source = pox::Normalize({info.orientation[0], info.orientation[1], info.orientation[2], info.orientation[3]});
@@ -988,6 +1016,13 @@ private:
         main.vMax = info.vMax;
         // With both eyes, the view covers both, still seen from the main eye.
         pox::WarpRenderer::SecondEye second;
+        if (source_ == Source::Layer) {
+            // Each eye sees further to its own side, which says whose picture this is, also just after swapping eyes.
+            const float lean = sourceFov.left + sourceFov.right;
+            const int mainEye = std::fabs(lean) > 0.01f ? (lean > 0 ? 1 : 0) : settings.eye;
+            main.lens = &steamvr_.Lens(mainEye);
+            second.lens = &steamvr_.Lens(mainEye ^ 1);
+        }
         pox::TanFov coveredFov = sourceFov;
         if (otherSrv) {
             const pox::EyeView& o = info.other;
@@ -1012,7 +1047,8 @@ private:
         }
 
         ID3D11RenderTargetView* rtv = settings.gammaFix ? rtvRaw_.Get() : rtvSrgb_.Get();
-        renderer_.Render(context_.Get(), rtv, width_, height_, main, outputFov, settings.fillEdges, otherSrv ? &second : nullptr);
+        renderer_.Render(context_.Get(), rtv, width_, height_, main, outputFov, settings.fillEdges, otherSrv ? &second : nullptr, [&] { reader_.MarkRead(); });
+        reader_.Release();  // before Present, which waits for the monitor
         ShowPicture(true);
         swapChain_->Present(1, 0);
     }
@@ -1044,6 +1080,79 @@ private:
                          windowed_.bottom - windowed_.top, SWP_FRAMECHANGED);
         }
         fullscreen_ = !fullscreen_;
+    }
+
+    // ---- Minimizing ----
+    //
+    // Windows stops drawing a minimized window, and OBS then gets a black picture. So this window is never left minimized:
+    // it moves past the edge of the screen instead, where Windows keeps drawing it. To the player it's the same: another
+    // window comes to the front, and the taskbar button brings this one back.
+
+    static constexpr UINT kStepAside = WM_APP + 1;
+
+    void StepAside() {
+        // Something else may have really minimized it (Win+D, another program): bring it back unseen first.
+        const bool minimized = IsIconic(hwnd_);
+        if (minimized) {
+            Cloak(true);
+            ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        }
+        if (!aside_) {
+            GetWindowRect(hwnd_, &normal_);
+            const HWND front = GetForegroundWindow();
+            if (front == hwnd_ || panel_.Owns(front)) SetForegroundWindow(WindowBelow());
+            aside_ = true;
+            panel_.Show(false);
+        }
+        MoveOutOfSight();
+        if (minimized) Cloak(false);
+    }
+
+    void ComeBack() {
+        aside_ = false;
+        if (!MonitorFromRect(&normal_, MONITOR_DEFAULTTONULL)) {  // its monitor is gone
+            RECT work{};
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+            OffsetRect(&normal_, work.left - normal_.left, work.top - normal_.top);
+        }
+        SetWindowPos(hwnd_, HWND_TOP, normal_.left, normal_.top, normal_.right - normal_.left, normal_.bottom - normal_.top, SWP_NOACTIVATE);
+        panel_.Show(settings.panelVisible);
+    }
+
+    void MoveOutOfSight() {
+        constexpr int kGap = 50;
+        const int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int right = left + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom = top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        const int width = normal_.right - normal_.left, height = normal_.bottom - normal_.top;
+        const POINT spots[] = {{normal_.left, bottom + kGap}, {normal_.left, top - height - kGap}, {right + kGap, normal_.top}, {left - width - kGap, normal_.top}};
+        // Windows scales the window for the monitor nearest to it, so stay near the same one: another could change the
+        // size OBS gets.
+        const HMONITOR home = MonitorFromRect(&normal_, MONITOR_DEFAULTTONEAREST);
+        POINT spot = spots[0];
+        for (const POINT& p : spots) {
+            const RECT there{p.x, p.y, p.x + width, p.y + height};
+            if (MonitorFromRect(&there, MONITOR_DEFAULTTONEAREST) != home) continue;
+            spot = p;
+            break;
+        }
+        SetWindowPos(hwnd_, HWND_BOTTOM, spot.x, spot.y, width, height, SWP_NOACTIVATE);
+    }
+
+    // The window Windows would bring to the front if this one were minimized, or the desktop.
+    HWND WindowBelow() const {
+        for (HWND h = GetWindow(hwnd_, GW_HWNDNEXT); h; h = GetWindow(h, GW_HWNDNEXT)) {
+            if (!IsWindowVisible(h) || IsIconic(h) || panel_.Owns(h) || GetWindowTextLengthW(h) == 0) continue;
+            if (GetWindowLongPtrW(h, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) continue;
+            DWORD cloaked = 0;  // e.g. on another virtual desktop
+            if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) continue;
+            return h;
+        }
+        return GetShellWindow();
+    }
+
+    void Cloak(bool on) {
+        const BOOL value = on ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd_, DWMWA_CLOAK, &value, sizeof(value));
     }
 
     void OnKey(WPARAM key) {
@@ -1103,11 +1212,28 @@ private:
         auto* self = reinterpret_cast<Viewer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         switch (msg) {
             case WM_SIZE:
-                if (self) {
+                if (self && wp == SIZE_MINIMIZED) {
+                    PostMessageW(hwnd, kStepAside, 0, 0);  // once Windows is done minimizing it
+                } else if (self) {
                     self->needResize_ = true;
-                    if (wp != SIZE_MINIMIZED) SetWindowPos(self->picture_, nullptr, 0, 0, LOWORD(lp), HIWORD(lp), SWP_NOZORDER | SWP_NOACTIVATE);
+                    SetWindowPos(self->picture_, nullptr, 0, 0, LOWORD(lp), HIWORD(lp), SWP_NOZORDER | SWP_NOACTIVATE);
                 }
                 return 0;
+            case WM_SYSCOMMAND:
+                if (!self || (wp & 0xFFF0) != SC_MINIMIZE) return DefWindowProcW(hwnd, msg, wp, lp);
+                // The taskbar button also sends this when the window is in front. If it's still in front while out of
+                // sight, because no other window would take over, the player wants it back.
+                self->aside_ ? self->ComeBack() : self->StepAside();
+                return 0;
+            case kStepAside:
+                if (self && (self->aside_ || IsIconic(hwnd))) self->StepAside();
+                return 0;
+            case WM_DISPLAYCHANGE:
+                if (self && self->aside_) PostMessageW(hwnd, kStepAside, 0, 0);  // the edge of the screen may have moved
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            case WM_ACTIVATE:
+                if (self && self->aside_ && LOWORD(wp) != WA_INACTIVE && !HIWORD(wp)) self->ComeBack();
+                return DefWindowProcW(hwnd, msg, wp, lp);
             case WM_SIZING:
                 if (self) self->KeepOutputShape(wp, reinterpret_cast<RECT*>(lp));
                 return TRUE;
@@ -1148,6 +1274,8 @@ private:
     bool fullscreen_ = false;
     bool needResize_ = true;
     RECT windowed_{};
+    bool aside_ = false;  // out of sight, which is what minimizing does here
+    RECT normal_{};       // where it was before that
     UINT width_ = 0, height_ = 0;
     LUID luid_{};
     int64_t lastDisplayTime_ = 0;
@@ -1157,6 +1285,7 @@ private:
     DWORD producerPid_ = 0;                          // who sent the newest captured frame
     pox::Producer producer_ = pox::Producer::None;
     pox::RtssGuard rtssGuard_;
+    pox::FrameLimiter limiter_;
     pox::SharedMapping mapping_;
     pox::CaptureReader reader_;
     pox::SteamVrSource steamvr_;

@@ -1311,6 +1311,130 @@ static void TestNoLinesInFill(IDXGIAdapter* adapter) {
     }
 }
 
+// A Valve Index's lens mask is round and covers a fifth of the picture, and glows leak a little light into it. SteamVR says
+// what shape it has. Neither the mask nor the join along its curved edge may show, and a game that doesn't draw the mask
+// must look as it would without knowing the shape.
+static void TestRoundLensMask(IDXGIAdapter* adapter) {
+    puts("-- both eyes, a round lens mask with light leaked into it: not seen");
+    // The shape comes as triangles, with y up: here one in the lower left corner.
+    const float corner[6] = {0, 0, 0.4f, 0, 0, 0.4f};
+    const pox::LensMask cut = pox::LensMaskFrom(corner, 1);
+    CHECK(cut.reach.size() == 2 * pox::LensMask::kRows);
+    CHECK(cut.reach[0] == 0 && cut.reach[1] == 1);
+    CHECK(std::fabs(cut.reach[2 * (pox::LensMask::kRows - 1)] - 0.4f) < 0.01f && cut.reach[2 * pox::LensMask::kRows - 1] == 1);
+    CHECK(pox::LensMaskFrom(nullptr, 0).reach.empty());
+
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    CHECK(SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx)));
+    const int size = 1024;
+    pox::LensMask lens;
+    for (int r = 0; r < pox::LensMask::kRows; ++r) {
+        const float y = ((r + 0.5f) / pox::LensMask::kRows - 0.5f) / 0.5f, half = 0.45f * std::sqrt(std::max(0.0f, 1 - y * y));
+        lens.reach.push_back(0.5f - half);
+        lens.reach.push_back(0.5f + half);
+    }
+    // How bright the mask is: black, a faint leak, a torch right behind its edge, or a game that doesn't draw it.
+    enum Kind { Black, Leaky, Torch, Whole, kKinds };
+    ComPtr<ID3D11ShaderResourceView> eyeSrv[2][kKinds];
+    for (int eye = 0; eye < 2; ++eye)
+        for (int kind = 0; kind < kKinds; ++kind) {
+            std::vector<uint32_t> px(static_cast<size_t>(size) * size);
+            for (int y = 0; y < size; ++y)
+                for (int x = 0; x < size; ++x) {
+                    const float u = (x + 0.5f) / size - 0.5f, v = (y + 0.5f) / size - 0.5f;
+                    const bool seen = kind == Whole || (u / 0.45f) * (u / 0.45f) + (v / 0.5f) * (v / 0.5f) < 1;
+                    // The torch is on the right, where the right eye's mask is. It reaches a fifth of the mask.
+                    const float torch = std::max(0.0f, 1 - std::hypot(u - 0.47f, v) / 0.3f);
+                    const uint32_t leak = kind == Leaky ? 3 : kind == Torch ? static_cast<uint32_t>(200 * torch) : 0;
+                    const uint32_t r = seen ? (eye == 0 ? 130 : 120) : leak, g = seen ? 120 : leak;
+                    px[static_cast<size_t>(y) * size + x] = 0xff000000u | g << 16 | g << 8 | r;
+                }
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width = d.Height = size;
+            d.MipLevels = d.ArraySize = 1;
+            d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.SampleDesc.Count = 1;
+            d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            const D3D11_SUBRESOURCE_DATA data{px.data(), size * 4, 0};
+            ComPtr<ID3D11Texture2D> tex;
+            CHECK(SUCCEEDED(device->CreateTexture2D(&d, &data, &tex)));
+            CHECK(SUCCEEDED(device->CreateShaderResourceView(tex.Get(), nullptr, &eyeSrv[eye][kind])));
+        }
+    D3D11_TEXTURE2D_DESC od{};
+    od.Width = 640;
+    od.Height = 360;
+    od.MipLevels = od.ArraySize = 1;
+    od.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    od.SampleDesc.Count = 1;
+    od.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> out;
+    ComPtr<ID3D11RenderTargetView> outRtv;
+    CHECK(SUCCEEDED(device->CreateTexture2D(&od, nullptr, &out)) && SUCCEEDED(device->CreateRenderTargetView(out.Get(), nullptr, &outRtv)));
+
+    const pox::TanFov fov[2] = {{-1.536f, 1.051f, 1.407f, -1.407f}, {-1.051f, 1.536f, 1.407f, -1.407f}};  // an Index
+    const float pos[2][3] = {{-0.032f, 0, 0}, {0.032f, 0, 0}};
+    for (int mainEye : {0, 1}) {
+        const int otherEye = mainEye ^ 1;
+        const auto draw = [&](Kind first, Kind then, bool known, bool both = true, float turn = 0) {
+            pox::WarpRenderer::Eye main;
+            pox::WarpRenderer::SecondEye second;
+            main.fov = fov[mainEye];
+            second.fov = fov[otherEye];
+            main.lens = second.lens = known ? &lens : nullptr;
+            const pox::Quat view = pox::FromAxisAngle(0, 1, 0, pox::Radians(turn));
+            const pox::TanFov covered = pox::PlaceEyes(pox::Quat{}, pos[mainEye], pox::Quat{}, pos[otherEye], view, &main, &second);
+            const pox::TanFov outFov = pox::ComputeOutputFov(both ? covered : main.fov, 0.0f, true, 640.0f / 360.0f);
+            pox::WarpRenderer warp;
+            CHECK(warp.Init(device.Get()));
+            for (int k = 0; k < 300; ++k) {
+                const Kind kind = k < 3 ? first : then;
+                main.srv = eyeSrv[mainEye][kind].Get();
+                second.srv = eyeSrv[otherEye][kind].Get();
+                warp.Render(ctx.Get(), outRtv.Get(), 640, 360, main, outFov, true, both ? &second : nullptr);
+            }
+            ID3D11RenderTargetView* none = nullptr;
+            ctx->OMSetRenderTargets(1, &none, nullptr);
+            return ReadBack(device.Get(), ctx.Get(), out.Get());
+        };
+        for (const bool known : {false, true})
+            for (const Kind then : {Black, Leaky}) {
+                const auto image = draw(Leaky, then, known);
+                int step = 0, darkest = 255;
+                for (int y = 1; y < 360; ++y)
+                    for (int x = 1; x < 640; ++x) {
+                        const size_t i = static_cast<size_t>(y) * 640 + x;
+                        darkest = std::min<int>(darkest, image[i].g);
+                        for (const size_t n : {i - 1, i - 640}) step = std::max({step, abs(image[i].r - image[n].r), abs(image[i].g - image[n].g)});
+                    }
+                printf("   main eye %s, shape %s, light in the mask %s: largest step %d of 255, darkest %d of 120\n", mainEye == 0 ? "left" : "right",
+                       known ? "known" : "not known", then == Leaky ? "all the time" : "at first", step, darkest);
+                if (known) CHECK(step <= 5 && darkest >= 70);  // the fill gets a third darker far out, by design
+            }
+        // Also with one eye, turned either way, and with a torch behind the mask.
+        for (const bool both : {false, true})
+            for (const Kind kind : {Leaky, Torch})
+                for (const float turn : {-15.0f, 0.0f, 15.0f}) {
+                    const auto image = draw(kind, kind, true, both, turn);
+                    int step = 0, darkest = 255;
+                    for (int y = 1; y < 360; ++y)
+                        for (int x = 1; x < 640; ++x) {
+                            const size_t i = static_cast<size_t>(y) * 640 + x;
+                            darkest = std::min<int>(darkest, image[i].g);
+                            for (const size_t n : {i - 1, i - 640}) step = std::max({step, abs(image[i].r - image[n].r), abs(image[i].g - image[n].g)});
+                        }
+                    printf("   main eye %s, %s, %s, turned %.0f: largest step %d of 255, darkest %d of 120\n", mainEye == 0 ? "left" : "right",
+                           both ? "both eyes" : "one eye", kind == Torch ? "a torch behind the mask" : "a faint leak", turn, step, darkest);
+                    CHECK(step <= 5 && darkest >= 60);
+                }
+        const auto with = draw(Whole, Whole, true), without = draw(Whole, Whole, false);
+        int differ = 0;
+        for (size_t i = 0; i < with.size(); ++i) differ = std::max({differ, abs(with[i].r - without[i].r), abs(with[i].g - without[i].g), abs(with[i].b - without[i].b)});
+        printf("   main eye %s, a game without the mask: at most %d of 255 different from not knowing the shape\n", mainEye == 0 ? "left" : "right", differ);
+        CHECK(differ == 0);
+    }
+}
+
 // A game draws the glow around a light from what each eye sees, so near the join it can be a lot brighter in one eye. One
 // correction per height can't follow that. The join mustn't show as an edge in the glow.
 static void TestGlowAtJoin(IDXGIAdapter* adapter) {
@@ -1985,6 +2109,7 @@ int wmain(int argc, wchar_t** argv) {
     TestDarkEdgeAtJoin(adapter.Get());
     TestMaskFill(adapter.Get());
     TestNoLinesInFill(adapter.Get());
+    TestRoundLensMask(adapter.Get());
     TestGlowAtJoin(adapter.Get());
     TestNearPostByJoin(adapter.Get());
     TestBlackShadows(adapter.Get());

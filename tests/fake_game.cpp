@@ -1,6 +1,6 @@
 // Feeds a shaking test scene through the real layer so pox_viewer.exe can be watched without a headset.
 // Usage: fake_game <pox_layer.dll> [seconds] [slow yaw degrees] [wall distance in metres, 0 for none] [options]
-// Options (comma separated): head, noise, pivot. See below.
+// Options (comma separated): head, noise, pivot, 120fps. See below.
 // Both eyes are rendered side by side in one image, 64 mm apart, with lopsided FOVs like a real headset.
 #include "fake_runtime.h"
 
@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "../src/viewer/frame_limiter.h"
 #include "world_scene.h"
 
 using Microsoft::WRL::ComPtr;
@@ -21,11 +22,13 @@ int wmain(int argc, wchar_t** argv) {
     const float wall = argc > 4 ? static_cast<float>(_wtof(argv[4])) : 0.0f;
     // Options, comma separated: "head" moves like a real head (a slow look around plus a wobble of a few hertz) instead
     // of the fast test shake; "noise" draws a non-repeating pattern; "pivot" puts the eyes 10 cm in front of the
-    // neck's pivot, so turning the head also moves them.
+    // neck's pivot, so turning the head also moves them; "120fps" makes 120 pictures a second (without it, about 50).
     const std::wstring options = argc > 5 ? argv[5] : L"";
     const bool headMotion = options.find(L"head") != std::wstring::npos;
     const bool noise = options.find(L"noise") != std::wstring::npos;
     const float pivot = options.find(L"pivot") != std::wstring::npos ? 0.10f : 0.0f;
+    const bool fast = options.find(L"120fps") != std::wstring::npos;
+    pox::FrameLimiter limiter;
     fake::Layer l;
     if (!fake::LoadLayer(argv[1], &l) || !fake::CreateLayerInstance(l)) return 1;
 
@@ -63,10 +66,12 @@ int wmain(int argc, wchar_t** argv) {
 
     const pox::TanFov fov[2] = {{-1.1f, 0.9f, 1.0f, -1.0f}, {-0.9f, 1.1f, 1.0f, -1.0f}};
     const float eyeOffset[2][3] = {{-0.032f, 0, 0}, {0.032f, 0, 0}};
-    const double dt = 1.0 / 90.0;
+    const double dt = fast ? 1.0 / 120.0 : 1.0 / 90.0;
     const int frames = static_cast<int>(seconds / dt);
     XrTime time = 1000000;
     for (int k = 0; k < frames; ++k) {
+        if (fast) limiter.Wait(120);
+        limiter.Drawing();
         float yaw, pitch, roll;
         if (headMotion) {
             const float t = static_cast<float>(k * dt);
@@ -110,7 +115,7 @@ int wmain(int argc, wchar_t** argv) {
         end.layerCount = 1;
         end.layers = layers;
         l.endFrame(session, &end);
-        Sleep(11);
+        if (!fast) Sleep(11);
     }
     l.destroySession(session);
     puts("fake_game done");

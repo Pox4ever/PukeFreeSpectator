@@ -1,9 +1,11 @@
-// Viewer side of the capture: opens the layer's shared textures and fetches the newest frame.
+// Viewer side of the capture: opens the layer's shared textures and hands out the newest frame, either as it is (Acquire,
+// Release: the viewer) or as a copy (Next: the tests and measuring tools).
 #pragma once
 #include <d3d11_4.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <wrl/wrappers/corewrappers.h>
 
 #include "../common/shared.h"
 
@@ -17,9 +19,8 @@ public:
         device_ = device;
         device_->GetImmediateContext(&context_);
         if (FAILED(device_.As(&device1_)) || FAILED(device_.As(&device5_)) || FAILED(context_.As(&context4_))) return false;
-        D3D11_QUERY_DESC q{};
-        q.Query = D3D11_QUERY_EVENT;
-        if (FAILED(device_->CreateQuery(&q, &copyDone_))) return false;
+        doneEvent_.Attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (!doneEvent_.IsValid() || FAILED(device5_->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&done_)))) return false;
         return SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&opener_)));
     }
 
@@ -30,8 +31,10 @@ public:
         ID3D11ShaderResourceView* otherSrv;  // the other eye, or null; info.other describes it
     };
 
-    // Returns true when a frame newer than the last call is ready to read.
-    bool Next(SharedHeader* header, Frame* out) {
+    // Returns true when a frame newer than the last call is ready to read. The pictures are the producer's own, not
+    // copies: they stay as they are only until Release, which must follow once everything that reads them is issued.
+    bool Acquire(SharedHeader* header, Frame* out) {
+        if (!LetGo(0)) return false;  // the graphics card is still reading the last one
         const LONG64 seq = header->latestSeq;
         if (seq == lastSeq_ || seq == 0) return false;
         UINT slot = static_cast<UINT>(seq % kSlots);
@@ -51,25 +54,91 @@ public:
             InterlockedExchange(&header->viewerReadingSlot, 0);
             return false;
         }
+        claimed_ = header;
+        marked_ = false;
         lastSeq_ = seq;
         const bool other = info.hasOther && others_[slot];
         context4_->Wait(fence_.Get(), info.fenceValue);
-        context_->CopyResource(local_.Get(), textures_[slot].Get());
-        if (other) context_->CopyResource(localOther_.Get(), others_[slot].Get());
-        context_->End(copyDone_.Get());
-        context_->Flush();
-        const uint64_t start = GetTickCount64();
-        while (context_->GetData(copyDone_.Get(), nullptr, 0, 0) == S_FALSE && GetTickCount64() - start < 100) Sleep(0);
-        InterlockedExchange(&header->viewerReadingSlot, 0);
         out->info = info;
         out->info.hasOther = other ? 1 : 0;
-        out->srv = localSrv_.Get();
-        out->texture = local_.Get();
-        out->otherSrv = other ? localOtherSrv_.Get() : nullptr;
+        out->srv = srvs_[slot].Get();
+        out->texture = textures_[slot].Get();
+        out->otherSrv = other ? otherSrvs_[slot].Get() : nullptr;
         return true;
     }
 
+    // Everything that reads the pictures has been issued. Calling it early, before drawing that doesn't need them, lets
+    // go of the slot sooner; otherwise Release does it.
+    void MarkRead() {
+        if (!claimed_ || marked_) return;
+        marked_ = SUCCEEDED(context4_->Signal(done_.Get(), ++doneValue_));
+        context_->Flush();
+    }
+
+    // Gives the slot back to the producer once the graphics card is through with it, asleep until then. (It used to ask
+    // over and over, which kept a processor core busy while a game had the graphics card full.) After 100 ms it goes on
+    // without; the slot then stays claimed until a later Acquire finds it done.
+    void Release() {
+        MarkRead();
+        LetGo(100);
+    }
+
+    // The same as Acquire, but with copies that stay valid until the next call, and nothing to release.
+    bool Next(SharedHeader* header, Frame* out) {
+        Frame shared{};
+        if (!Acquire(header, &shared)) return false;
+        const bool copied = MakeLocal(shared);
+        if (copied) {
+            Microsoft::WRL::ComPtr<ID3D11Resource> other;
+            context_->CopyResource(local_.Get(), shared.texture);
+            if (shared.otherSrv) {
+                shared.otherSrv->GetResource(&other);
+                context_->CopyResource(localOther_.Get(), other.Get());
+            }
+        }
+        Release();
+        *out = shared;
+        out->srv = localSrv_.Get();
+        out->texture = local_.Get();
+        out->otherSrv = shared.otherSrv ? localOtherSrv_.Get() : nullptr;
+        return copied;
+    }
+
 private:
+    // Frees the claimed slot if the graphics card is through with it, or gets there within `ms`.
+    bool LetGo(DWORD ms) {
+        if (!claimed_) return true;
+        const uint64_t start = GetTickCount64();
+        while (marked_ && done_->GetCompletedValue() < doneValue_) {
+            // The event may still go off for an earlier frame that wasn't waited out, hence the loop.
+            const uint64_t waited = GetTickCount64() - start;
+            if (waited >= ms || FAILED(done_->SetEventOnCompletion(doneValue_, doneEvent_.Get()))) return false;
+            WaitForSingleObject(doneEvent_.Get(), static_cast<DWORD>(ms - waited));
+        }
+        InterlockedExchange(&claimed_->viewerReadingSlot, 0);
+        claimed_ = nullptr;
+        return true;
+    }
+
+    // Textures for Next's copies, like the shared ones.
+    bool MakeLocal(const Frame& shared) {
+        if (!local_ && !MakeCopyTarget(shared, &local_, &localSrv_)) return false;
+        return !shared.otherSrv || localOther_ || MakeCopyTarget(shared, &localOther_, &localOtherSrv_);
+    }
+    bool MakeCopyTarget(const Frame& shared, Microsoft::WRL::ComPtr<ID3D11Texture2D>* texture, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>* srv) {
+        D3D11_TEXTURE2D_DESC td{};
+        shared.texture->GetDesc(&td);
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.MiscFlags = 0;
+        D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+        shared.srv->GetDesc(&d);
+        if (SUCCEEDED(device_->CreateTexture2D(&td, nullptr, texture->ReleaseAndGetAddressOf())) &&
+            SUCCEEDED(device_->CreateShaderResourceView(texture->Get(), &d, srv->ReleaseAndGetAddressOf())))
+            return true;
+        texture->Reset();
+        return false;
+    }
+
     // The frame `back` frames before the newest of the open generation. Sequence numbers can skip a slot, which then
     // holds an older frame, so the frames are ordered by their fence values, which only go up.
     bool OlderFrame(const SharedHeader* header, int back, UINT* slot, FrameInfo* info) const {
@@ -112,12 +181,24 @@ private:
         // so the next frame tries again.
         openGeneration_ = -1;
         openPid_ = 0;
-        for (UINT i = 0; i < kSlots; ++i) textures_[i] = opened[i];
+        local_.Reset();
+        localSrv_.Reset();
+        localOther_.Reset();
+        localOtherSrv_.Reset();
+        D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format = static_cast<DXGI_FORMAT>(header->viewDxgiFormat);
+        d.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        d.Texture2D.MipLevels = 1;
+        for (UINT i = 0; i < kSlots; ++i) {
+            textures_[i] = opened[i];
+            if (FAILED(device_->CreateShaderResourceView(textures_[i].Get(), &d, srvs_[i].ReleaseAndGetAddressOf()))) return false;
+        }
         fence_ = fence;
         // The other eye's textures exist only if the producer was asked for both eyes.
         bool haveOthers = true;
         for (UINT i = 0; i < kSlots; ++i) {
             others_[i].Reset();
+            otherSrvs_[i].Reset();
             HANDLE h = nullptr;
             const std::wstring name = SharedObjectName(pid, generation, OtherSlotName(i).c_str());
             if (!haveOthers || FAILED(opener_->OpenSharedHandleByName(name.c_str(), GENERIC_ALL, &h))) {
@@ -126,27 +207,11 @@ private:
             }
             const HRESULT hr = device1_->OpenSharedResource1(h, IID_PPV_ARGS(&others_[i]));
             CloseHandle(h);
-            haveOthers = SUCCEEDED(hr);
+            haveOthers = SUCCEEDED(hr) && SUCCEEDED(device_->CreateShaderResourceView(others_[i].Get(), &d, &otherSrvs_[i]));
         }
-        if (!haveOthers)
+        if (!haveOthers) {
             for (auto& t : others_) t.Reset();
-        D3D11_TEXTURE2D_DESC td{};
-        textures_[0]->GetDesc(&td);
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        td.MiscFlags = 0;
-        localSrv_.Reset();
-        local_.Reset();
-        localOtherSrv_.Reset();
-        localOther_.Reset();
-        if (FAILED(device_->CreateTexture2D(&td, nullptr, &local_))) return false;
-        D3D11_SHADER_RESOURCE_VIEW_DESC d{};
-        d.Format = static_cast<DXGI_FORMAT>(header->viewDxgiFormat);
-        d.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        d.Texture2D.MipLevels = 1;
-        if (FAILED(device_->CreateShaderResourceView(local_.Get(), &d, &localSrv_))) return false;
-        if (haveOthers && (FAILED(device_->CreateTexture2D(&td, nullptr, &localOther_)) ||
-                           FAILED(device_->CreateShaderResourceView(localOther_.Get(), &d, &localOtherSrv_)))) {
-            for (auto& t : others_) t.Reset();
+            for (auto& v : otherSrvs_) v.Reset();
         }
         openGeneration_ = generation;
         openPid_ = pid;
@@ -161,12 +226,18 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device> opener_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> textures_[kSlots];
     Microsoft::WRL::ComPtr<ID3D11Texture2D> others_[kSlots];
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> local_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvs_[kSlots];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> otherSrvs_[kSlots];
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> local_;  // Next's copies, made when it's first used
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> localSrv_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> localOther_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> localOtherSrv_;
-    Microsoft::WRL::ComPtr<ID3D11Query> copyDone_;
-    Microsoft::WRL::ComPtr<ID3D11Fence> fence_;
+    Microsoft::WRL::ComPtr<ID3D11Fence> fence_;  // the producer's: a frame's pictures are in place
+    Microsoft::WRL::ComPtr<ID3D11Fence> done_;   // ours: the graphics card is through reading them
+    Microsoft::WRL::Wrappers::Event doneEvent_;
+    uint64_t doneValue_ = 0;
+    SharedHeader* claimed_ = nullptr;  // where a slot is claimed, until it's given back
+    bool marked_ = false;              // done_ has been told about the claimed frame
     LONG64 lastSeq_ = 0;
     int openGeneration_ = -1;
     DWORD openPid_ = 0;

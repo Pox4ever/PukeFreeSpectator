@@ -1,10 +1,13 @@
 // Loaded into vrcompositor.exe. It copies a game's eye image, before overlays are added, to the viewer, along with
 // the exact pose the game rendered it with. It works for any game SteamVR runs and doesn't touch the game.
 //
-// How it finds the frame, from reverse engineering the compositor (SteamVR 2.18.4):
+// How it finds the frame, from reverse engineering the compositor (SteamVR 2.18.4, and 2.19.7 for the Index):
 // - A 400-byte constant buffer per eye is written once per frame. Bytes 0x00-0x3F hold the eye's camera matrix,
 //   with the game's rotation transposed and the eye position in the last row. Byte 0x180 holds the image index.
 // - Each eye's three images are bound together at pixel shader slots 0, 1 and 2, just after that eye's buffer.
+// - With a headset SteamVR drives itself ("direct mode": Valve Index), the images are bound on a deferred context, where
+//   the drawing is recorded before the poses are filled in, and with other buffers than the ones written: see
+//   "Drawing recorded ahead" below.
 // Those are checked by content, and if they stop matching after a SteamVR update, capture just stays off.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -15,6 +18,8 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
@@ -35,6 +40,7 @@ namespace {
 
 constexpr UINT kEyeBufferSize = 400;
 constexpr UINT kIndexOffset = 0x180;
+constexpr size_t kViewOffset = 0x80;
 
 std::wstring g_logPath;
 std::recursive_mutex g_mutex;
@@ -88,7 +94,7 @@ struct Eye {
     uint32_t lastPublishedIndex = 0xffffffff;
     DWORD ownerPid = 0;
     // The latest write of this eye's buffer, for publishing both eyes together.
-    float matrix[16] = {};
+    float matrix[16] = {};  // see GamePose
     uint32_t index = 0;
     uint64_t writeSerial = 0;
 };
@@ -150,6 +156,7 @@ using CopyRegionFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resour
 using ResolveFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, ID3D11Resource*, UINT, DXGI_FORMAT);
 struct ContextHooks {
     void** table;
+    bool deferred;  // records drawing for later instead of doing it
     MapFn map;
     UnmapFn unmap;
     SetSRVFn setSrv;
@@ -160,7 +167,7 @@ struct ContextHooks {
     CopyRegionFn copyRegion;
     ResolveFn resolve;
 };
-constexpr LONG kMaxHooked = 8;
+constexpr LONG kMaxHooked = 24;
 ContextHooks g_hooked[kMaxHooked] = {};
 volatile LONG g_hookedCount = 0;  // entries are complete before this counts them, so hooks can read without a lock
 const ContextHooks& HooksFor(ID3D11DeviceContext* c) {
@@ -453,6 +460,142 @@ void PublishPair(ID3D11DeviceContext* ctx, int mainEye) {
     g_publisher.Publish(ctx, m.images[m.index].Get(), m.viewFormat, mainEye, m.matrix, o.images[o.index].Get(), o.matrix);
 }
 
+// ---- Drawing recorded ahead ----
+//
+// Seen on a Valve Index (SteamVR 2.19.7, 2026-12-23), each frame, all on one thread:
+//   immediate context: write both eye buffers, with the new image index
+//   deferred context:  per eye, twice: bind another 400-byte buffer (slot 3), then the eye's three images (slots 0-2)
+//   immediate context: write both eye buffers again, then execute the recording
+// The bound buffers are filled from the written ones on the graphics card, so they aren't the ones in g_eyes. Which eye
+// each belongs to is read back from it once: it holds the same camera matrix.
+
+struct RecordedEye {
+    ComPtr<ID3D11Buffer> buffer;
+    ComPtr<ID3D11Buffer> readBack;
+    ComPtr<ID3D11Texture2D> images[3];
+    DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+    DWORD ownerPid = 0;
+    uint64_t seenMs = 0;
+    int eye = -1;  // not known yet
+};
+RecordedEye g_recorded[2];
+ID3D11Buffer* g_recordedBuffer = nullptr;  // the eye-sized buffer bound last while recording; only compared until it's used
+bool g_readingBack = false;
+uint64_t g_readBackMs = 0;
+int g_readBackTries = 0;
+
+void UseImages(int eye, ComPtr<ID3D11Texture2D> (&images)[3], DXGI_FORMAT viewFormat, DWORD owner) {
+    Eye& e = g_eyes[eye];
+    if (e.images[0].Get() == images[0].Get()) return;
+    D3D11_TEXTURE2D_DESC d{};
+    images[0]->GetDesc(&d);
+    Log("eye %d now uses images %ux%u, view format %d, from process %lu", eye, d.Width, d.Height, static_cast<int>(viewFormat), owner);
+    for (int i = 0; i < 3; ++i) e.images[i] = images[i];
+    e.viewFormat = viewFormat;
+    e.ownerPid = owner;
+}
+
+void OnBufferRecorded(UINT count, ID3D11Buffer* const* buffers) {
+    for (UINT i = 0; buffers && i < count; ++i) {
+        if (!buffers[i]) continue;
+        D3D11_BUFFER_DESC d{};
+        buffers[i]->GetDesc(&d);
+        if (d.ByteWidth == kEyeBufferSize) g_recordedBuffer = buffers[i];
+    }
+}
+
+void OnImagesRecorded(ComPtr<ID3D11Texture2D> (&images)[3], DXGI_FORMAT viewFormat, DWORD owner) {
+    if (!g_recordedBuffer || !owner) return;
+    const uint64_t now = GetTickCount64();
+    RecordedEye* r = nullptr;
+    for (RecordedEye& known : g_recorded)
+        if (known.buffer.Get() == g_recordedBuffer) r = &known;
+    if (!r) {
+        for (RecordedEye& known : g_recorded)
+            if (!r && (!known.buffer || now - known.seenMs > 1000)) r = &known;
+        if (!r) return;
+        *r = {};
+        r->buffer = g_recordedBuffer;
+        for (RecordedEye& known : g_recorded) known.eye = -1;  // the two are told apart together
+        g_readingBack = false;
+        g_readBackTries = 0;
+    }
+    r->seenMs = now;
+    for (int i = 0; i < 3; ++i) r->images[i] = images[i];
+    r->viewFormat = viewFormat;
+    r->ownerPid = owner;
+    if (r->eye >= 0) UseImages(r->eye, r->images, viewFormat, owner);
+}
+
+// Tells the two recorded buffers apart by the eye positions in them. Both are copied at the same moment, and read once
+// the graphics card is done, without waiting for it.
+void IdentifyRecorded(ID3D11DeviceContext* ctx) {
+    constexpr int kTries = 40;
+    if (!g_recorded[0].buffer || !g_recorded[1].buffer || (g_recorded[0].eye >= 0 && g_recorded[1].eye >= 0)) return;
+    const uint64_t now = GetTickCount64();
+    if (!g_readingBack) {
+        if (g_readBackTries > 0 && now - g_readBackMs < 250) return;
+        ComPtr<ID3D11Device> device;
+        ctx->GetDevice(&device);
+        for (RecordedEye& r : g_recorded) {
+            D3D11_BUFFER_DESC d{};
+            d.ByteWidth = kEyeBufferSize;
+            d.Usage = D3D11_USAGE_STAGING;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (!r.readBack && FAILED(device->CreateBuffer(&d, nullptr, &r.readBack))) return;
+            ctx->CopyResource(r.readBack.Get(), r.buffer.Get());
+        }
+        g_readingBack = true;
+        g_readBackMs = now;
+        ++g_readBackTries;
+        return;
+    }
+    float eyes[2][100];
+    for (int i = 0; i < 2; ++i) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        const HRESULT hr = ctx->Map(g_recorded[i].readBack.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return;
+        if (FAILED(hr)) {
+            g_readingBack = false;
+            return;
+        }
+        std::memcpy(eyes[i], m.pData, sizeof(eyes[i]));
+        ctx->Unmap(g_recorded[i].readBack.Get(), 0);
+    }
+    g_readingBack = false;
+    float along = 0;
+    bool readable = true;
+    for (int i = 0; i < 2; ++i) readable = readable && LooksLikeEyeBuffer(eyes[i], *reinterpret_cast<const uint32_t*>(&eyes[i][kIndexOffset / 4]));
+    for (int i = 0; readable && i < 3; ++i) along += (eyes[1][12 + i] - eyes[0][12 + i]) * eyes[0][i];
+    if (!readable || std::fabs(along) < 0.01f) {
+        if (g_readBackTries == kTries) Log("recorded drawing: can't tell the eyes apart (eye buffers: %s, %.1f mm)", readable ? "yes" : "no", along * 1000.0f);
+        return;
+    }
+    g_recorded[0].eye = along > 0 ? 0 : 1;
+    g_recorded[1].eye = g_recorded[0].eye ^ 1;
+    float turn = 0;  // the angle between the two eyes' forward axes: an Index's are turned outward
+    for (int i = 0; i < 3; ++i) turn += eyes[0][8 + i] * eyes[1][8 + i];
+    Log("recorded drawing: eyes told apart, the %s one is drawn first, separation %.1f mm, turned %.1f degrees apart", g_recorded[0].eye == 0 ? "left" : "right",
+        std::fabs(along) * 1000.0f, std::acos(std::clamp(turn, -1.0f, 1.0f)) * 57.29578f);
+    for (RecordedEye& r : g_recorded) UseImages(r.eye, r.images, r.viewFormat, r.ownerPid);
+}
+
+// The game's pose for one eye: right, up, back and position, a row each. It comes from the game's view matrix at 0x80. The
+// camera matrix at 0x00 is the headset's own eye, which is the same thing only if the headset's eyes look straight ahead.
+// An Index's are turned outward by 5 degrees each, while SteamVR has the games draw straight ahead.
+//
+// Known limit: both are for the refresh being drawn. When a game misses refreshes in a headset SteamVR drives itself, some
+// pictures come up one refresh later than they were drawn for, so their pose is up to one refresh too new. Which ones
+// can't be told from the buffer (measured on an Index at 120 Hz, see CLAUDE.md).
+void GamePose(const float* buffer, float (&pose)[16]) {
+    const float* view = buffer + kViewOffset / 4;
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int c = 0; c < 3; ++c) pose[axis * 4 + c] = view[c * 4 + axis];
+        pose[axis * 4 + 3] = 0;
+    }
+    std::memcpy(pose + 12, buffer + 12, 4 * sizeof(float));  // the eye is in the same place in both
+}
+
 void OnEyeBufferWritten(ID3D11DeviceContext* ctx, ID3D11Resource* buffer, const void* data) {
     const auto* f = static_cast<const float*>(data);
     const uint32_t index = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(data) + kIndexOffset);
@@ -480,7 +623,7 @@ void OnEyeBufferWritten(ID3D11DeviceContext* ctx, ID3D11Resource* buffer, const 
         e.position[i] = f[12 + i];
         e.right[i] = f[i];  // the rotation is transposed, so the camera's right vector is the first row
     }
-    std::memcpy(e.matrix, f, sizeof(e.matrix));
+    GamePose(f, e.matrix);
     e.index = index;
     e.writeSerial = ++g_writeSerial;
     OrderEyes();
@@ -489,6 +632,7 @@ void OnEyeBufferWritten(ID3D11DeviceContext* ctx, ID3D11Resource* buffer, const 
     }
     g_lastWrittenEye = eye;
     if (!g_eyesOrdered) return;
+    IdentifyRecorded(ctx);
     if (!g_traceBinds) Seq("WRITE eye %d buffer %p index %u", eye, buffer, index);
     // Each frame is rendered in two passes, each writing both eye buffers and then binding one eye's image set.
     // The first pass after the index changes is the left eye, and the second is the right.
@@ -502,13 +646,13 @@ void OnEyeBufferWritten(ID3D11DeviceContext* ctx, ID3D11Resource* buffer, const 
     Eye& current = g_eyes[eye];
     if (current.images[index] && index != current.lastPublishedIndex && OwnerIsRunningGame(current.ownerPid)) {  // once per image, not once per pass
         current.lastPublishedIndex = index;
-        g_publisher.Publish(ctx, current.images[index].Get(), current.viewFormat, eye, f);
+        g_publisher.Publish(ctx, current.images[index].Get(), current.viewFormat, eye, current.matrix);
     }
 }
 
 // The game's three images are bound together right after their eye's buffer.
-void OnViewsBound(ID3D11DeviceContext* ctx, UINT start, UINT count, ID3D11ShaderResourceView* const* views) {
-    if (start != 0 || count < 3 || !views || !views[0] || !views[1] || !views[2] || !g_eyesOrdered) return;
+void OnViewsBound(bool recorded, UINT start, UINT count, ID3D11ShaderResourceView* const* views) {
+    if (start != 0 || count < 3 || !views || !views[0] || !views[1] || !views[2] || (!g_eyesOrdered && !recorded)) return;
     ComPtr<ID3D11Texture2D> tex[3];
     D3D11_TEXTURE2D_DESC first{};
     for (int i = 0; i < 3; ++i) {
@@ -525,11 +669,9 @@ void OnViewsBound(ID3D11DeviceContext* ctx, UINT start, UINT count, ID3D11Shader
     views[0]->GetDesc(&sd);
     Seq("BIND set %p %p %p", tex[0].Get(), tex[1].Get(), tex[2].Get());
     // A set already matched to an eye stays with it, so a lone rebind can't swap the eyes.
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; !recorded && i < 2; ++i) {
         if (g_eyes[i].images[0].Get() == tex[0].Get()) return;
     }
-    const int eye = g_nextBindEye;
-    Eye& e = g_eyes[eye];
     static const GUID kName = {0x429b8c22, 0x9188, 0x4b0c, {0x87, 0x42, 0xac, 0xb0, 0xbf, 0x85, 0xc2, 0x00}};
     char name[128] = {};
     UINT nameSize = sizeof(name) - 1;
@@ -537,15 +679,13 @@ void OnViewsBound(ID3D11DeviceContext* ctx, UINT start, UINT count, ID3D11Shader
     // The compositor names these 'ColorTextureSet-Process<pid>-Image<n>', which tells us who submitted them.
     DWORD owner = 0;
     if (const char* p = strstr(name, "-Process")) owner = strtoul(p + 8, nullptr, 10);
-    e.ownerPid = owner;
-    Log("eye %d now uses images %ux%u, view format %d, name '%s'", eye, first.Width, first.Height, static_cast<int>(sd.Format), name);
-    for (int i = 0; i < 3; ++i) e.images[i] = tex[i];
-    e.viewFormat = sd.Format;
+    if (recorded) OnImagesRecorded(tex, sd.Format, strstr(name, "ColorTextureSet") ? owner : 0);
+    else UseImages(g_nextBindEye, tex, sd.Format, owner);
 }
 
 HRESULT STDMETHODCALLTYPE HookMap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* m) {
     const HRESULT hr = HooksFor(c).map(c, r, sub, type, flags, m);
-    if (SUCCEEDED(hr) && m && type == D3D11_MAP_WRITE_DISCARD) {
+    if (SUCCEEDED(hr) && m && type == D3D11_MAP_WRITE_DISCARD && !HooksFor(c).deferred) {
         D3D11_RESOURCE_DIMENSION dim{};
         r->GetType(&dim);
         if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
@@ -596,6 +736,7 @@ void STDMETHODCALLTYPE HookPsCb(ID3D11DeviceContext* c, UINT s, UINT n, ID3D11Bu
     {
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
         NoteCb("PS", s, n, b);
+        if (HooksFor(c).deferred) OnBufferRecorded(n, b);
     }
     HooksFor(c).psCb(c, s, n, b);
 }
@@ -665,7 +806,7 @@ void STDMETHODCALLTYPE HookSetSrv(ID3D11DeviceContext* c, UINT start, UINT count
     {
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
         if (g_traceBinds) TraceStage("PS", start, count, views);
-        OnViewsBound(c, start, count, views);
+        OnViewsBound(HooksFor(c).deferred, start, count, views);
     }
     HooksFor(c).setSrv(c, start, count, views);
 }
@@ -685,6 +826,7 @@ bool Patch(void** vtable, int index, void* hook, T* original) {
 // call reaches the hooks below, since device vtables are shared; the first call from a device patches its context.
 // More than one device can be patched, because the frame is found by content, not by which device draws it.
 using GetCtxFn = void(STDMETHODCALLTYPE*)(ID3D11Device*, ID3D11DeviceContext**);
+using CreateDeferredFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, UINT, ID3D11DeviceContext**);
 using CreateBufferFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_BUFFER_DESC*, const D3D11_SUBRESOURCE_DATA*, ID3D11Buffer**);
 using CreateTex2DFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_TEXTURE2D_DESC*, const D3D11_SUBRESOURCE_DATA*, ID3D11Texture2D**);
 using CreateSrvFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC*, ID3D11ShaderResourceView**);
@@ -692,6 +834,7 @@ using CreateRtvFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, ID3D11Resource*, 
 using Open1Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, HANDLE, REFIID, void**);
 using OpenByNameFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, LPCWSTR, DWORD, REFIID, void**);
 GetCtxFn g_getCtx = nullptr;
+CreateDeferredFn g_createDeferred = nullptr;
 CreateBufferFn g_createBuffer = nullptr;
 CreateTex2DFn g_createTex2D = nullptr;
 CreateSrvFn g_createSrv = nullptr;
@@ -700,7 +843,7 @@ Open1Fn g_open1 = nullptr;
 OpenByNameFn g_openByName = nullptr;
 ID3D11Device* g_ownDevice = nullptr;  // the throwaway device made to reach the shared vtable
 
-void PatchContextTable(void** table);
+void PatchContextTable(void** table, bool deferred);
 
 void PatchContextOf(ID3D11Device* dev) {
     if (!dev || dev == g_ownDevice || !g_getCtx) return;
@@ -709,10 +852,10 @@ void PatchContextOf(ID3D11Device* dev) {
     if (!ctx) return;
     void** table = *reinterpret_cast<void***>(ctx);
     ctx->Release();
-    PatchContextTable(table);
+    PatchContextTable(table, false);
 }
 
-void PatchContextTable(void** table) {
+void PatchContextTable(void** table, bool deferred) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     const LONG n = g_hookedCount;
     for (LONG i = 0; i < n; ++i)
@@ -721,6 +864,7 @@ void PatchContextTable(void** table) {
     // Record this table's originals before pointing it at the hooks, so a hook never runs without them.
     ContextHooks& h = g_hooked[n];
     h.table = table;
+    h.deferred = deferred;
     h.map = reinterpret_cast<MapFn>(table[14]);
     h.unmap = reinterpret_cast<UnmapFn>(table[15]);
     h.setSrv = reinterpret_cast<SetSRVFn>(table[8]);
@@ -740,8 +884,8 @@ void PatchContextTable(void** table) {
         ok = ok && Patch(table, 25, reinterpret_cast<void*>(HookVsSrv), &ignored) && Patch(table, 46, reinterpret_cast<void*>(HookCopyRegion), &ignored) &&
              Patch(table, 47, reinterpret_cast<void*>(HookCopyRes), &ignored) && Patch(table, 57, reinterpret_cast<void*>(HookResolve), &ignored) &&
              Patch(table, 67, reinterpret_cast<void*>(HookCsSrv), &ignored);
-    if (!g_contextTable) g_contextTable = table;
-    Log("context %ld hooked: %d", n + 1, ok ? 1 : 0);
+    if (!g_contextTable && !deferred) g_contextTable = table;
+    Log("context %ld hooked: %d%s", n + 1, ok ? 1 : 0, deferred ? " (deferred)" : "");
 }
 
 HRESULT STDMETHODCALLTYPE HookOpen(ID3D11Device* dev, HANDLE h, REFIID iid, void** out) {
@@ -751,6 +895,12 @@ HRESULT STDMETHODCALLTYPE HookOpen(ID3D11Device* dev, HANDLE h, REFIID iid, void
 void STDMETHODCALLTYPE HookGetCtx(ID3D11Device* dev, ID3D11DeviceContext** out) {
     g_getCtx(dev, out);
     PatchContextOf(dev);
+}
+HRESULT STDMETHODCALLTYPE HookCreateDeferred(ID3D11Device* dev, UINT flags, ID3D11DeviceContext** out) {
+    PatchContextOf(dev);
+    const HRESULT hr = g_createDeferred(dev, flags, out);
+    if (SUCCEEDED(hr) && out && *out && dev != g_ownDevice) PatchContextTable(*reinterpret_cast<void***>(*out), true);
+    return hr;
 }
 HRESULT STDMETHODCALLTYPE HookCreateBuffer(ID3D11Device* dev, const D3D11_BUFFER_DESC* d, const D3D11_SUBRESOURCE_DATA* i, ID3D11Buffer** o) {
     PatchContextOf(dev);
@@ -777,24 +927,53 @@ HRESULT STDMETHODCALLTYPE HookOpenByName(ID3D11Device* dev, LPCWSTR name, DWORD 
     return g_openByName(dev, name, access, iid, out);
 }
 
-// The context table slots any copy of this DLL may change (the last five only while tracing). They're left out of the
+// The context table slots any copy of this DLL may change (46 to 67 only while tracing, 41 and 58 only in copies built
+// to investigate a new SteamVR). They're left out of the
 // comparison, since an older copy may already have changed them, and the comparison covers all of them, so a match is
 // known to be long enough to patch safely.
-bool IsHookedSlot(size_t i) { return i == 7 || i == 8 || i == 14 || i == 15 || i == 16 || i == 25 || i == 46 || i == 47 || i == 57 || i == 67; }
+bool IsHookedSlot(size_t i) { return i == 7 || i == 8 || i == 14 || i == 15 || i == 16 || i == 25 || i == 46 || i == 47 || i == 57 || i == 67 || i == 41 || i == 58; }
 constexpr size_t kTableCompare = 70;
 
-// Looks for copies of `reference` in one block of memory. No C++ objects here, so a block freed mid-scan can be caught.
-// `reference` itself is skipped: it's a copy of a table, not one, and patching past its end would corrupt the stack.
-size_t ScanRegion(const uint8_t* start, size_t size, void* const* reference, void** ownTable, void*** found, size_t maxFound) {
+// The tables looked for: this DLL's own immediate and deferred context's.
+struct ReferenceTables {
+    void** own[2];                    // where they are: skipped, like the copies below
+    void* copy[2][kTableCompare];
+    uintptr_t d3dStart, d3dEnd;       // d3d11.dll in memory
+};
+
+// Direct3D changes some entries of a context's table while it runs, to other functions of its own (draws, dispatches and
+// copies: 19 of these 70 in the Index's compositor, none of the ones hooked here). So some may differ, as long as they
+// still lead into d3d11.dll. An immediate and a deferred context's tables differ in 61.
+constexpr int kMayDiffer = 30;
+bool SameTable(void* const* p, void* const* reference, const ReferenceTables& t) {
+    int differ = 0;
+    for (size_t k = 1; k < kTableCompare; ++k) {
+        if (IsHookedSlot(k) || p[k] == reference[k]) continue;
+        const auto at = reinterpret_cast<uintptr_t>(p[k]);
+        if (at < t.d3dStart || at >= t.d3dEnd || ++differ > kMayDiffer) return false;
+    }
+    return true;
+}
+
+struct FoundTable {
+    void** table;
+    bool deferred;
+};
+
+// Looks for context tables in one block of memory. No C++ objects here, so a block freed mid-scan can be caught. The
+// references themselves are skipped: a copy of a table isn't one, and patching past its end would corrupt the stack.
+size_t ScanRegion(const uint8_t* start, size_t size, const ReferenceTables& t, FoundTable* found, size_t maxFound) {
     size_t count = 0;
     __try {
         const auto* p = reinterpret_cast<void* const*>(start);
         const size_t n = size / sizeof(void*);
         for (size_t i = 0; i + kTableCompare <= n && count < maxFound; ++i) {
-            if (p[i] != reference[0] || p + i == ownTable || p + i == reference) continue;
-            bool same = true;
-            for (size_t k = 1; k < kTableCompare && same; ++k) same = IsHookedSlot(k) || p[i + k] == reference[k];
-            if (same) found[count++] = const_cast<void**>(p + i);
+            for (int d = 0; d < 2; ++d) {
+                if (!t.own[d] || p[i] != t.copy[d][0] || p + i == t.own[0] || p + i == t.own[1] || p + i == t.copy[0] || p + i == t.copy[1]) continue;
+                if (!SameTable(p + i, t.copy[d], t)) continue;
+                found[count++] = {const_cast<void**>(p + i), d == 1};
+                break;
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -802,20 +981,28 @@ size_t ScanRegion(const uint8_t* start, size_t size, void* const* reference, voi
 }
 
 // A game started before this DLL loaded has had its images opened already, and while it runs the compositor makes
-// no device calls, only context calls. So the compositor's immediate context is found by its function table, which
-// is a per-object copy holding the same functions as this DLL's own context's table.
-int FindAndPatchContexts(void** ownTable) {
-    void* reference[kTableCompare];
-    std::memcpy(reference, ownTable, sizeof(reference));
-    void** found[8] = {};
+// no device calls, only context calls. So the compositor's contexts are found by their function tables, which are
+// per-object copies holding the same functions as this DLL's own contexts' tables.
+int FindAndPatchContexts(void** ownTable, void** ownDeferredTable) {
+    ReferenceTables t{};
+    t.own[0] = ownTable;
+    t.own[1] = ownDeferredTable;
+    for (int d = 0; d < 2; ++d)
+        if (t.own[d]) std::memcpy(t.copy[d], t.own[d], sizeof(t.copy[d]));
+    const auto d3d = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"d3d11.dll"));
+    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(d3d + reinterpret_cast<const IMAGE_DOS_HEADER*>(d3d)->e_lfanew);
+    t.d3dStart = d3d;
+    t.d3dEnd = d3d + headers->OptionalHeader.SizeOfImage;
+    constexpr size_t kMost = 16;
+    FoundTable found[kMost] = {};
     size_t total = 0;
     MEMORY_BASIC_INFORMATION mi{};
-    for (uint8_t* at = nullptr; total < 8 && VirtualQuery(at, &mi, sizeof(mi)) == sizeof(mi); at = static_cast<uint8_t*>(mi.BaseAddress) + mi.RegionSize) {
+    for (uint8_t* at = nullptr; total < kMost && VirtualQuery(at, &mi, sizeof(mi)) == sizeof(mi); at = static_cast<uint8_t*>(mi.BaseAddress) + mi.RegionSize) {
         const DWORD readable = PAGE_READWRITE | PAGE_READONLY | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_READ;
         if (mi.State != MEM_COMMIT || mi.Type != MEM_PRIVATE || !(mi.Protect & readable) || (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) continue;
-        total += ScanRegion(static_cast<const uint8_t*>(mi.BaseAddress), mi.RegionSize, reference, ownTable, found + total, 8 - total);
+        total += ScanRegion(static_cast<const uint8_t*>(mi.BaseAddress), mi.RegionSize, t, found + total, kMost - total);
     }
-    for (size_t i = 0; i < total; ++i) PatchContextTable(found[i]);
+    for (size_t i = 0; i < total; ++i) PatchContextTable(found[i].table, found[i].deferred);
     return static_cast<int>(total);
 }
 
@@ -859,21 +1046,25 @@ DWORD WINAPI Install(void*) {
     void** table = *reinterpret_cast<void***>(dev.Get());
     bool ok = Patch(table, 40, reinterpret_cast<void*>(HookGetCtx), &g_getCtx) && Patch(table, 28, reinterpret_cast<void*>(HookOpen), &g_open) &&
               Patch(table, 3, reinterpret_cast<void*>(HookCreateBuffer), &g_createBuffer) &&
+              Patch(table, 27, reinterpret_cast<void*>(HookCreateDeferred), &g_createDeferred) &&
               Patch(table, 5, reinterpret_cast<void*>(HookCreateTex2D), &g_createTex2D) &&
               Patch(table, 7, reinterpret_cast<void*>(HookCreateSrv), &g_createSrv) && Patch(table, 9, reinterpret_cast<void*>(HookCreateRtv), &g_createRtv);
     if (SUCCEEDED(dev.As(&dev1)))  // same table, extended
-        ok = ok && Patch(table, 49, reinterpret_cast<void*>(HookOpen1), &g_open1) && Patch(table, 50, reinterpret_cast<void*>(HookOpenByName), &g_openByName);
+        ok = ok && Patch(table, 48, reinterpret_cast<void*>(HookOpen1), &g_open1) && Patch(table, 49, reinterpret_cast<void*>(HookOpenByName), &g_openByName);
     Log("pox_compositor loaded in pid %lu; device hooks: %d", GetCurrentProcessId(), ok ? 1 : 0);
     dev1.Reset();
     ID3D11DeviceContext* own = nullptr;
     g_getCtx(dev.Get(), &own);
     void** ownTable = own ? *reinterpret_cast<void***>(own) : nullptr;
     if (own) own->Release();
+    ID3D11DeviceContext* ownDeferred = nullptr;  // kept alive as well
+    dev->CreateDeferredContext(0, &ownDeferred);
+    void** ownDeferredTable = ownDeferred ? *reinterpret_cast<void***>(ownDeferred) : nullptr;
     dev.Detach();  // kept alive so its pointer, and its context's table, can't be reused by a compositor device
     // Look again a few times while nothing is hooked, for a compositor still starting up.
     for (int attempt = 0; ownTable && attempt < 6 && !g_contextTable; ++attempt) {
         if (attempt) Sleep(2000u << attempt);
-        const int found = FindAndPatchContexts(ownTable);
+        const int found = FindAndPatchContexts(ownTable, ownDeferredTable);
         Log("context search %d: %d found", attempt + 1, found);
     }
     return 0;

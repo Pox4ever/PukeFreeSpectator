@@ -359,6 +359,18 @@ Not tested yet:
   than show junk, but they haven't been exercised against a changed build.
 - Whether any anti-cheat system objects to a DLL in `vrcompositor.exe`. It's not in the game, but that isn't proof.
 
+On a Valve Index (2026-12-23, SteamVR 2.19.7), where SteamVR drives the headset itself, three things differ:
+
+- The game's images are bound on a deferred context, whose commands run later on the immediate one. Before each eye's
+  images, another 400-byte buffer is bound at slot 3 there, not one of the two being written. Each frame: write both eye
+  buffers, record (left eye twice, then right eye twice), write both again, execute.
+- `0x00` and `0x80` aren't each other's inverse: `0x00` is the headset's eye, turned outward by 5 degrees, and `0x80` the game's
+  view, straight ahead. `0xC0` is the game's projection, and `0x100` and `0x140` look like the inverse projections of the
+  headset's eye and of the game. So the shader looks from the headset's eye into the game's picture.
+- The poses are for the refresh being drawn, and move on while a late game's last picture stays up. They never exactly
+  match the game's own (`m_HmdPose` in SteamVR's frame timing), unlike on the Quest. The other buffers written each frame
+  (304, 80, 16 and 12 bytes) hold no poses.
+
 ### A SteamVR driver instead of the compositor DLL (investigated, not built)
 
 SteamVR's documented driver interface for direct mode, `IVRDriverDirectModeComponent_009` (`openvr_driver.h`), has

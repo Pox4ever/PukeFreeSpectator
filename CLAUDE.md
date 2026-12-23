@@ -14,7 +14,7 @@ says which one is sending.
 | --- | --- | --- | --- |
 | `(game)` | `src/layer`, an OpenXR API layer inside the game | OpenXR | No |
 | `(driver)` | `src/capture_driver`, a SteamVR driver add-on hooking driver_oculus's pointers to LibOVR | Any, on Quest + Virtual Desktop | Yes: does nothing on an Index |
-| `(compositor)` | `src/compositor/pox_compositor.cpp`, a DLL the viewer loads into vrcompositor.exe | OpenVR | Only ever measured on Quest + Virtual Desktop |
+| `(compositor)` | `src/compositor/pox_compositor.cpp`, a DLL the viewer loads into vrcompositor.exe | OpenVR | Quest + Virtual Desktop; on an Index see the plan below |
 
 - The layer goes first; the driver steps aside for it; the DLL steps aside for anyone.
 - The viewer loads the DLL only if the driver isn't hooked in (a named event), and waits until vrcompositor is 20 s old.
@@ -24,7 +24,7 @@ says which one is sending.
 ## Build, test, deploy
 
 `build.cmd` builds everything. It works while the viewer or SteamVR runs (it renames locked files aside), but a running
-program keeps its old copy until restarted. Then run the three tests listed in README.md.
+program keeps its old copy until restarted. Then run the four tests listed in README.md.
 
 The controls panel is `src/viewer/panel.h`, drawn with Direct2D in software so that OBS and RTSS can't hook it. After
 changing it, also run `tests/test_panel.ps1` and look at the pictures it takes. The panel is per-monitor DPI aware in a
@@ -73,20 +73,35 @@ its absolute path, and run registration tools (`vrpathreg`, `capture_driver.ps1`
 
 ### What's known and what isn't
 
-- The layer should work as is: nothing in it depends on the headset. Not tried on an Index.
-- **The compositor DLL is the risk.** Everything it relies on was found in *driver direct mode* (vrcompositor.txt:
-  "Headset is using driver direct mode"), which is how Virtual Desktop connects. An Index uses SteamVR's normal direct
-  mode, where the compositor draws to the display itself. That may be a different code path with different buffers.
-- The DLL works on SteamVR 2.18.4 and 2.19.7 (v1796954977) with the Quest. So if the Index PC runs 2.19.7 and it fails
-  there, the cause is the Index's mode, not a SteamVR change. The capture driver hasn't been run on 2.19.7.
+Tried on an Index on 2026-12-23 (120 Hz, SteamVR 2.19.7, "Headset is using direct mode"):
+
+- **The layer works as is:** Into the Radius 2, title `(game)`.
+- **The compositor DLL needed two fixes** for Blade & Sorcery (OpenVR). With both, the viewer showed `(compositor)` 5 s
+  after it was opened, at 116 pictures a second, and in four saved frames the eyes meet at the join. How steady it looks
+  is still to be judged by the player.
+  1. In this mode SteamVR binds the game's images on a **deferred context**, with other 400-byte buffers than the ones it
+     writes. The DLL now hooks deferred contexts too, and tells the eyes apart by reading those buffers back once
+     ("Drawing recorded ahead"). Its context search also failed because Direct3D had changed 19 of the 70 compared
+     function pointers; it now accepts up to 30, if they lead into d3d11.dll.
+  2. The matrix at `0x00` is the headset's physical eye, turned outward by 5 degrees. SteamVR has games draw straight
+     ahead (`GetEyeToHeadTransform` has no turn), and the game's view is at `0x80`. Using `0x00` showed everything near the
+     join twice. A far boat was at the same tangent in both raw pictures (0.686 and 0.688), which proved it.
+- **Known limit: pose and picture can be one refresh apart when the game misses frames.** Blade & Sorcery made about 107
+  of 120 frames a second. SteamVR then holds a picture for a second refresh, and the ones after it come up a refresh late,
+  until the game skips one. The buffer's pose always belongs to the refresh being drawn. Tried on recorded data: giving
+  the first 1 to 8 pictures after a held one the pose before; at best 10% better, so left out. The true pose of each
+  frame is in `IVRCompositor::GetFrameTimings` (`m_HmdPose`), which any program can read; matching those records to the
+  pictures is the way to fix it. A game that keeps up (90 Hz, or a lower render resolution) doesn't have the problem.
+- The Quest path (images bound on the immediate context) is unchanged but hasn't been run since these fixes.
+- The capture driver hasn't been run on 2.19.7, and does nothing on an Index.
 
 What the DLL expects, all in `pox_compositor.cpp`:
 
 1. A 400-byte constant buffer per eye, updated once per frame with `Map(WRITE_DISCARD)` (`kEyeBufferSize`, `HookMap`).
-2. In it: the eye's camera matrix at `0x00` (rotation transposed, position in the last row) and the image index 0-2 at
-   `0x180` (`LooksLikeEyeBuffer`).
+2. In it: the headset eye's camera matrix at `0x00` (rotation transposed, position in the last row), the game's view matrix
+   at `0x80` (`GamePose`), its projection at `0xC0`, and the image index 0-2 at `0x180` (`LooksLikeEyeBuffer`).
 3. Each eye's three images, shared textures of the same size, bound together at pixel shader slots 0-2 right after that
-   eye's buffer (`OnViewsBound`), and named `ColorTextureSet-Process<pid>-Image<n>`.
+   eye's buffer, or on a deferred context after another buffer of that size (`OnViewsBound`), and named `ColorTextureSet-Process<pid>-Image<n>`.
 
 ### Baseline to compare with (Quest, SteamVR 2.19.7, Blade & Sorcery, 2026-12-20)
 
@@ -116,6 +131,7 @@ a game; then `on` and restart SteamVR.
    - `pox_compositor loaded in pid N; device hooks: 1`
    - `context search 1: N found`
    - `eyes identified, separation ~60-70 mm`
+   - `recorded drawing: eyes told apart, the left one is drawn first, separation ~60-70 mm, turned 10.0 degrees apart`
    - `eye 0 now uses images WxH ...` and `eye 1 now uses images ...`
    - `sharing the game's image: WxH ...`
 5. Have the player judge steadiness, then measure (next section).
@@ -140,16 +156,21 @@ with red (left) and blue (right) markers and known poses. Use it to check the pa
 
 ### If it captures but looks wrong
 
-- **Eyes are canted on the Index** (turned a few degrees outward). Check that the matrix in the buffer is the eye's pose
-  including that turn, not the head's: the two eyes' orientations should differ by the angle in
-  `GetEyeToHeadTransform`. If they don't, compose it in `Publisher::Describe`. Wrong cant shows as the two eyes not
-  meeting at the join, and as a slight swim with one eye.
+- **Eyes are canted on the Index** (turned 5 degrees outward each), but SteamVR has games draw straight ahead. The two
+  eyes' published orientations should differ by the angle in `GetEyeToHeadTransform`, which was 0. A game that draws
+  turned eyes itself hasn't been seen. Wrong cant shows as things near the join appearing twice.
 - `OrderEyes` picks left and right by position along the first eye's right vector. A few degrees of cant doesn't
   change that.
 - **FOV:** `GetProjectionRaw` names are swapped: `bottom` is the up tangent, `top` the down one. Already handled.
 - **Rates above 90 Hz, or motion smoothing:** SteamVR may show one game image for several refreshes. Publishing is per new
   image index, so that should be fine; check with `producers.py`.
-- The lens mask, its blur fill and the vignette removal are measured from the picture, not assumed per headset.
+- **The lens mask is round on the Index** and covers 23% of each picture; on the Quest it's nearly a rectangle. Its shape
+  comes from SteamVR (`SteamVrSource::Lens`, `lens_mask.h`), with one eye as with both, and is used while the picture gets
+  darker across its edge; else the mask is learned from the picture (`cs_fits`). Don't judge by how lit the mask is: a torch
+  behind it shines all over it, and that switched the shape off live. Everything about the join is measured from the
+  mask's edge (`EdgeAt`), not from the picture's side. A game that draws no mask can lose that part of its picture to the
+  fill while it's too dark to tell. Seen live with one eye and the headset still; not with both, nor on a Quest.
+- The blur fill and the vignette removal are measured from the picture, not assumed per headset.
 
 ## Measuring instead of guessing
 
@@ -174,6 +195,18 @@ light band.
 
 ## Known traps
 
+- **Windows' window capture gives OBS about 50 pictures a second** on a 165 Hz screen (measured), with or without the viewer's
+  frame rate limit (`frame_limiter.h`, 60 by default). Repeated frames in a recording come from there first
+  (viewer-wishlist.md, section 9). `fake_game.exe` makes only about 50 a second itself, unless given `120fps`.
+- **Don't load test copies of the DLL into a SteamVR someone is playing in without asking**, and give every analysis script
+  a time limit. On 2026-12-23 a script with an endless loop took 9 GB, the PC ran out of memory, and SteamVR and the game
+  crashed.
+- **The viewer borrows the shared pictures** (`CaptureReader::Acquire`/`Release`) and draws from them directly; only the
+  tests and measuring tools still copy (`Next`). A borrowed slot must be given back on every way out of `RenderLatest`.
+  It waits for the graphics card asleep, not by asking over and over.
+- **The viewer is never really minimized** (`StepAside`): Windows stops drawing a minimized window, and OBS gets black. It
+  moves past the edge of the screen instead. `test_minimize.exe` checks it through Windows.Graphics.Capture.
+- `test_panel.ps1` fails 5 output size checks on a PC whose screens are 1080p: the window can't be 1920x1080 there.
 - **Never kill a program that reads the shared frames** (the viewer, `capture_probe`, `seam_lab`; `timeout` kills too). It
   leaves the shared fence at `UINT64_MAX` for good (measured on D3D11 and D3D12; a normal exit doesn't), so waits return
   at once and the reader gets each slot's old picture: exactly 4 frames behind its pose, which looks like no stabilizing
