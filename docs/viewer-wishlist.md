@@ -332,4 +332,6 @@ how to publish one: "Updates and releases" in CLAUDE.md). Choices made:
 - **Not while SteamVR opened it.** Windows asks for permission on the desktop, which nobody sees with a headset on. The update is
   downloaded and waits until SteamVR closes.
 - **One try per version.** After a "no" to Windows, or an update that failed, only the button tries that version again.
-- Not yet seen: Windows' question and an install into Program Files through an update. The tests install into their own folder.
+- Seen live on 2026-12-23: 2026.12.23.1 updated itself to 2026.12.23.2 in Program Files, and SteamVR then opened the new one.
+  Not yet seen: an update that waited for SteamVR to close, and a first install that SteamVR opens without the viewer having
+  been opened by hand.
