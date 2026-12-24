@@ -44,6 +44,11 @@ which needs its "Allow Transparency"; that's not tried in OBS.
 
 A game that sends nothing for a second, as in a long loading screen, counts as waiting. That used to be black.
 
+Since 2026-12-24 it's a choice, "While no game is running" on the App tab: transparent (the default), black, or a picture or
+GIF of the player's. The picture is drawn into the viewer's own swap chain, so Game Capture and a fixed output size work
+with it too. That swap chain has no transparency on the screen, so see-through parts of a picture come out black. For that,
+"Transparent" with the picture below it in OBS does the job.
+
 ### Window Capture on "Automatic" (2026-12-24)
 
 OBS's Window Capture starts on the capture method "Automatic", and that gave black. OBS then goes by the window's class name

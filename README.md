@@ -13,7 +13,7 @@ without SteamVR's overlays. For streaming and recording with OBS. Automatic: no 
 <p>
   <img src="docs/images/panel.png" width="270" alt="The View tab while a game runs, with that game's own settings">
   <img src="docs/images/panel-custom.png" width="270" alt="Custom stabilization, started from the Mild preset">
-  <img src="docs/images/panel-app.png" width="270" alt="The App tab: main eye, output size, frame rate and updates">
+  <img src="docs/images/panel-app.png" width="270" alt="The App tab: main eye, output size, frame rate, what shows without a game, and updates">
 </p>
 
 *The controls panel: a game with its own settings, Custom stabilization with its sliders, and the App tab.*
@@ -27,8 +27,8 @@ without SteamVR's overlays. For streaming and recording with OBS. Automatic: no 
 - **Both eyes:** the other eye fills the side for a wider view, lined up where the two pictures meet.
 - **Settings per game**, kept apart from the general ones, and shareable as text (Copy / Paste). Some games come with
   ready-made settings in [`profiles`](profiles/README.md).
-- **For OBS:** a fixed output size (720p, 1080p, 1440p), a frame rate limit, blurred instead of black edges when you turn
-  fast, and see-through while no game is running.
+- **For OBS:** a fixed output size (720p, 1080p, 1440p), a frame rate limit, and blurred instead of black edges when you turn
+  fast. While no game is running, the window is transparent, black, or shows your own picture or GIF.
 
 ### What it's been tried on
 
@@ -133,14 +133,15 @@ cd PukeFreeSpectator
 .\build\test_e2e.exe .\build\pox_layer.dll
 .\build\driver_test\test_capture_driver.exe .\build\capture_driver\poxcapture\bin\win64\driver_poxcapture.dll
 .\build\test_minimize.exe
+.\build\test_idle.exe
 .\build\test_update.exe
 ```
 
 Each test ends with "all passed". They need a real graphics card, but no headset and no SteamVR. `test_minimize` shows a
-viewer window for about 15 seconds; run it by itself, since other windows opening can disturb it. After changing the
-controls panel, also run `tests\test_panel.ps1`: it clicks through the panel and saves pictures of it. After changing the
-updater, the installer or the package, run `tests\test_install.ps1` and `tests\test_update.ps1`, which updates a viewer
-from start to finish.
+viewer window for about 15 seconds; run it by itself, since other windows opening can disturb it. `test_idle` shows some for
+about 40 seconds. After changing the controls panel, also run `tests\test_panel.ps1`: it clicks through the panel and saves
+pictures of it. After changing the updater, the installer or the package, run `tests\test_install.ps1` and
+`tests\test_update.ps1`, which updates a viewer from start to finish.
 
 ## Run it without the zip
 

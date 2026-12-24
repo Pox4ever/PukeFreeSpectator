@@ -34,6 +34,7 @@ cl %CFLAGS% "%ROOT%tests\fake_game.cpp" /Fe"%OUT%\fake_game.exe" /link d3d11.lib
 cl %CFLAGS% "%ROOT%tests\test_update.cpp" /Fe"%OUT%\test_update.exe" /link user32.lib shell32.lib ole32.lib windowsapp.lib || exit /b 1
 
 cl %CFLAGS% "%ROOT%tests\test_minimize.cpp" /Fe"%OUT%\test_minimize.exe" /link d3d11.lib dxgi.lib user32.lib windowsapp.lib || exit /b 1
+cl %CFLAGS% "%ROOT%tests\test_idle.cpp" /Fe"%OUT%\test_idle.exe" /link d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib user32.lib windowsapp.lib || exit /b 1
 
 cl %CFLAGS% "%ROOT%tests\mirror_probe.cpp" /Fe"%OUT%\mirror_probe.exe" /link d3d11.lib d3d12.lib dxgi.lib d3dcompiler.lib user32.lib shell32.lib ole32.lib || exit /b 1
 

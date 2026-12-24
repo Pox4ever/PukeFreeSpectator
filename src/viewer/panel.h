@@ -34,7 +34,7 @@ enum class PanelCmd {
     None, Preset, EditCopy, DeletePreset, Eye, BothEyes, AlignSeam, UndoVignette, Upright, Symmetric, Gamma, FillEdges,
     Compositor, ShowOverlays, MirrorFallback, OutputSize, Fullscreen, Slider, BackToDefaults, SavePreset, Closed,
     GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom, MatchBlur, ResetGame, Tab, Resized, FrameRate,
-    Updates, UpdateNow,
+    Updates, UpdateNow, Idle, IdlePicture,
 };
 
 struct PanelState {
@@ -71,6 +71,8 @@ struct PanelState {
     int outputSize = 0;
     std::vector<Choice> frameRates;  // the first is for no limit
     int frameRate = 0;
+    int idle = 0;                // without a game: 0 transparent, 1 black, 2 a picture
+    std::wstring idlePicture;    // that picture's name
     int updates = 0;             // 0 install them, 1 only say so, 2 don't look
     std::wstring updateStatus;   // the version, and what's known about a newer one
     std::wstring updateButton;   // empty while there's nothing to click
@@ -199,7 +201,7 @@ public:
     }
 
 private:
-    static constexpr float kMinWidth = 344, kMaxWidth = 600, kMinHeight = 200, kMargin = 12, kPad = 12, kGap = 10, kRow = 33, kChip = 31;
+    static constexpr float kMinWidth = 344, kMaxWidth = 600, kMinHeight = 200, kMargin = 12, kPad = 12, kGap = 10, kRow = 33, kChip = 31, kTab = 36;
     static constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN, kExStyle = 0;
     static constexpr UINT_PTR kSlideTimer = 1, kTipTimer = 2;
     static constexpr UINT kTipDelayMs = 500;
@@ -270,6 +272,11 @@ private:
                 if (first) return {L"Draws every picture the game makes. Takes the most from the graphics card.", L"Only for watching on a screen faster than 60 Hz. For a 60 fps stream, 60."};
                 return {L"Draws at most this many pictures a second, evenly spaced. Fewer leaves more of the graphics card for the game.",
                         L"The frame rate you stream or record at, so 60 for most."};
+            case PanelCmd::Idle:
+                if (first) return {L"You see through the window, and OBS shows what's below it in your sources. In fullscreen it's black.", L"If you have a waiting screen in OBS: put it below this window there."};
+                if (id.second == 1) return {L"The window is black.", L"If you don't want to see what's behind the window."};
+                return {L"Shows a picture or GIF of yours, whole, with black around it if its shape is different.", L"The easiest waiting screen: OBS needs nothing else. 16:9 fills most outputs."};
+            case PanelCmd::IdlePicture: return {L"Picks another picture: PNG, JPEG, GIF, BMP or WebP. If you move or delete the file, it's gone here too.", L""};
             case PanelCmd::Compositor: return {L"Captures games that don't use OpenXR too, without menus or overlays in the picture.", L"On."};
             case PanelCmd::ShowOverlays: return {L"Shows SteamVR's own mirror instead, with its menus and overlays. It can't be steadied well.", L"Off, unless viewers should see the overlays."};
             case PanelCmd::MirrorFallback: return {L"Uses SteamVR's mirror when a game can't be captured directly. It can't be steadied well.", L"On only if a game shows no picture otherwise."};
@@ -281,12 +288,12 @@ private:
             case PanelCmd::UpdateNow: return {L"Checks GitHub for a new version, or installs the one it found. The viewer closes and opens again, so the picture is gone for a few seconds.", L""};
             case PanelCmd::Tab:
                 if (first) return {L"How the picture looks. These settings can be different for each game.", L""};
-                return {L"Your main eye, the output size, the frame rate, the capture and updates. The same for every game.", L""};
+                return {L"Your main eye, the output size, the frame rate, what shows without a game, the capture and updates. The same for every game.", L""};
             default: return {};
         }
     }
 
-    enum class Kind { Card, Heading, Text, Status, Chip, Switch, Button, Slider, NameBox };
+    enum class Kind { Card, Heading, Text, Status, Tab, Chip, Switch, Button, Slider, NameBox };
     struct Item {
         Kind kind;
         D2D1_RECT_F r{};
@@ -350,8 +357,12 @@ private:
         y += 28;
         close(10);
 
-        choices({{L"View", L""}, {state_.updateWaiting ? L"App (update)" : L"App", L""}}, tab_, PanelCmd::Tab, 2);
-        y += kGap;
+        // Side by side on one line across the panel, the open one underlined.
+        y -= 4;
+        const float half = (left + right) / 2;
+        items_.push_back({Kind::Tab, {left, y, half, y + kTab}, PanelCmd::Tab, 0, L"View", L"", tab_ == 0});
+        items_.push_back({Kind::Tab, {half, y, right, y + kTab}, PanelCmd::Tab, 1, state_.updateWaiting ? L"App (update)" : L"App", L"", tab_ == 1});
+        y += kTab + kGap;
         if (tab_ == 0) ArrangeView(open, close, choices, toggle, button, y, in, inRight);
         else {
             // What's about the player and the PC. Nothing here differs per game; everything on the other tab can.
@@ -364,6 +375,15 @@ private:
             open(L"Frame rate");
             choices(state_.frameRates, state_.frameRate, PanelCmd::FrameRate, static_cast<int>(std::max<size_t>(1, state_.frameRates.size())));
             close(12);
+            open(L"While no game is running");
+            choices({{L"Transparent", L""}, {L"Black", L""}, {L"Picture", L""}}, state_.idle, PanelCmd::Idle, 3);
+            if (state_.idle == 2) {
+                y += 8;
+                button(L"Change", PanelCmd::IdlePicture, inRight - 84, inRight, 26);
+                items_.push_back({Kind::Text, {in, y, inRight - 90, y + 26}, PanelCmd::None, 0, state_.idlePicture});
+                y += 26;
+                close(10);
+            } else close(12);
             open(L"Capture");
             y -= 4;
             toggle(L"Capture any game through SteamVR", L"C", PanelCmd::Compositor, state_.compositor, true);
@@ -737,6 +757,12 @@ private:
                     Text(i.label, state_.light == PanelState::Light::Message ? body_.Get() : strong_.Get(), {i.r.left + 22, i.r.top, i.r.right, i.r.bottom}, kText);
                     break;
                 }
+                case Kind::Tab:
+                    if (hover) Fill({i.r.left, i.r.top, i.r.right, i.r.bottom - 1}, 6, Mix(kBack, kHover, down ? 0.75f : 0.5f));
+                    Fill({i.r.left, i.r.bottom - 1, i.r.right, i.r.bottom}, 0, 0x343A47);
+                    if (i.on) Fill({i.r.left, i.r.bottom - 3, i.r.right, i.r.bottom}, 1.5f, kAccent);
+                    Text(i.label, i.on ? strong_.Get() : body_.Get(), {i.r.left + 6, i.r.top, i.r.right - 6, i.r.bottom - 2}, i.on ? kText : kMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    break;
                 case Kind::Chip: {
                     Fill(i.r, 7, i.on ? Mix(kAccent, 0xFFFFFF, hover ? 0.15f : 0) : Mix(down ? kAccent : hover ? kHover : kControl, kControl, down ? 0.75f : 0));
                     // With a key, the name is centred in what's left of it.

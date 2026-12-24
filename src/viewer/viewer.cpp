@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,7 @@
 #include "clipboard.h"
 #include "frame_limiter.h"
 #include "game_profiles.h"
+#include "idle_picture.h"
 #include "panel.h"
 #include "rtss_guard.h"
 #include "steamvr_source.h"
@@ -106,6 +108,9 @@ std::wstring ReadyMadeProfilesDir() {
 // What to do about new versions, as in the panel.
 enum Updates { kUpdateAutomatic, kUpdateTell, kUpdateOff };
 
+// What the window shows while no game is being captured, as in the panel.
+enum Idle { kIdleNothing, kIdleBlack, kIdlePicture };
+
 // The GameLook part can be different per game; the rest is the same for all.
 struct Settings : pox::GameLook {
     bool showOverlays = false;
@@ -117,6 +122,8 @@ struct Settings : pox::GameLook {
     int outputSize = 0;
     int frameRate = 60;  // one of kFrameRates
     int eye = 0;  // the main (dominant) eye
+    int idle = kIdleNothing;
+    std::wstring idlePicture;  // the file for kIdlePicture
     int updates = kUpdateAutomatic;
     std::wstring triedUpdate;  // the last version it began to install by itself. Once is enough: the player may have said no
     pox::MirrorPoseMode poseMode = pox::MirrorPoseMode::RenderPose;
@@ -145,6 +152,8 @@ Settings LoadSettings() {
     s.outputSize = std::clamp(read(L"outputSize", s.outputSize), 0, kOutputSizeCount - 1);
     if (const int rate = read(L"frameRate", s.frameRate); FrameRateIndex(rate) >= 0) s.frameRate = rate;
     s.eye = read(L"eye", s.eye) ? 1 : 0;
+    s.idle = std::clamp(read(L"idle", s.idle), 0, 2);
+    s.idlePicture = pox::IniText(path, L"viewer", L"idlePicture");
     s.updates = std::clamp(read(L"updates", s.updates), 0, 2);
     s.triedUpdate = pox::IniText(path, L"viewer", L"triedUpdate");
     s.poseMode = read(L"mirrorPoseLatest", 0) ? pox::MirrorPoseMode::Latest : pox::MirrorPoseMode::RenderPose;
@@ -164,6 +173,8 @@ pox::IniLines SettingsLines(const Settings& s) {
     add(L"outputSize", s.outputSize);
     add(L"frameRate", s.frameRate);
     add(L"eye", s.eye);
+    add(L"idle", s.idle);
+    out.push_back({L"idlePicture", s.idlePicture});
     add(L"updates", s.updates);
     out.push_back({L"triedUpdate", s.triedUpdate});
     add(L"mirrorPoseLatest", s.poseMode == pox::MirrorPoseMode::Latest);
@@ -175,6 +186,7 @@ void SaveSettings(const Settings& s, pox::IniLines* saved) {
     pox::IniLines lines = SettingsLines(s);
     if (lines == *saved) return;
     const std::wstring path = SettingsPath();
+    if (std::any_of(s.idlePicture.begin(), s.idlePicture.end(), [](wchar_t c) { return c > 126; })) pox::ConvertToUnicodeIni(path);
     for (size_t i = 0; i < lines.size(); ++i)
         if (saved->empty() || (*saved)[i] != lines[i]) WritePrivateProfileStringW(L"viewer", lines[i].first.c_str(), lines[i].second.c_str(), path.c_str());
     if (saved->empty()) {  // settings from earlier versions
@@ -719,6 +731,9 @@ private:
         s.outputSize = settings.outputSize;
         for (const FrameRate& r : kFrameRates) s.frameRates.push_back({r.name, L""});
         s.frameRate = FrameRateIndex(settings.frameRate);
+        s.idle = settings.idle;
+        s.idlePicture = settings.idlePicture.substr(settings.idlePicture.find_last_of(L"\\/") + 1);
+        if (idlePictureBad_) s.idlePicture = L"Can't open " + s.idlePicture;
         DescribeUpdates(&s);
         panel_.Set(std::move(s));
     }
@@ -829,6 +844,15 @@ private:
                 break;
             case Cmd::OutputSize: SetOutputSize(index); break;
             case Cmd::FrameRate: settings.frameRate = kFrameRates[std::clamp(index, 0, kFrameRateCount - 1)].perSecond; break;
+            case Cmd::Idle:
+                if (index == kIdlePicture && settings.idlePicture.empty()) {
+                    PickIdlePicture();
+                    return;
+                }
+                settings.idle = std::clamp(index, 0, 2);
+                cleared_ = false;
+                break;
+            case Cmd::IdlePicture: PickIdlePicture(); return;
             case Cmd::Updates:
                 settings.updates = std::clamp(index, 0, 2);
                 if (settings.updates == kUpdateAutomatic) settings.triedUpdate.clear();
@@ -847,6 +871,24 @@ private:
                 return;
             default: return;
         }
+        UpdateTitle();
+    }
+
+    // The answer comes as kPicturePicked, once the player has chosen. Tests can't answer a dialog: they leave the path in a file.
+    void PickIdlePicture() {
+        if (pickingPicture_) return;
+        pickingPicture_ = true;
+        if (const std::wstring test = TestSettingsDir(); !test.empty()) IdlePicturePicked(pox::IniText(test + L"\\pick.ini", L"pick", L"path"));
+        else pox::AskForPicture(panel_.hwnd(), hwnd_, kPicturePicked);
+    }
+    void IdlePicturePicked(const std::wstring& path) {
+        pickingPicture_ = false;
+        if (path.empty()) return;
+        settings.idlePicture = path;
+        settings.idle = kIdlePicture;
+        idlePicture_.Unload();  // it may be the same file with something else in it
+        idlePictureBad_ = false;
+        cleared_ = false;
         UpdateTitle();
     }
 
@@ -952,6 +994,7 @@ private:
         swapChain_.Reset();
         reader_ = {};
         renderer_ = {};
+        idlePicture_.DropDevice();
         context_.Reset();
         device_.Reset();
 
@@ -1005,25 +1048,42 @@ private:
         return true;
     }
 
-    // Nothing to show: the window goes see-through. In fullscreen it's black instead, since an invisible window over
-    // the whole screen would only swallow clicks.
+    // No game to show: the window goes see-through or black, or shows the player's own picture. One that can't be read counts
+    // as see-through. In fullscreen that's black instead, since an invisible window over the whole screen would only swallow
+    // clicks.
     void ShowNothing() {
         SetSource(Source::None);
-        if (fullscreen_ && !deviceReady_) {
-            ComPtr<IDXGIFactory1> factory;
-            ComPtr<IDXGIAdapter1> adapter;
-            DXGI_ADAPTER_DESC1 desc{};
-            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapters1(0, &adapter)) && SUCCEEDED(adapter->GetDesc1(&desc)))
-                EnsureDevice(desc.AdapterLuid);
+        if (settings.idle != kIdlePicture) idlePicture_.Unload();
+        const bool picture = settings.idle == kIdlePicture && idlePicture_.Load(settings.idlePicture);
+        if (const bool bad = settings.idle == kIdlePicture && !picture; bad != idlePictureBad_) {
+            idlePictureBad_ = bad;
+            cleared_ = false;
+            SyncPanel();
         }
-        // No alpha either: that's what OBS's Game Capture goes by, with "Allow Transparency" on.
-        if (!cleared_ && deviceReady_ && EnsureTarget()) {
-            const float nothing[4] = {};
-            context_->ClearRenderTargetView(rtvRaw_.Get(), nothing);
+        const bool show = fullscreen_ || settings.idle == kIdleBlack || picture;
+        if (show && !EnsureAnyDevice()) {
+            ShowPicture(false);
+            return;
+        }
+        const bool next = picture && idlePicture_.Step();
+        if ((!cleared_ || next || (picture && needResize_)) && deviceReady_ && EnsureTarget()) {
+            // See-through has no alpha either: that's what OBS's Game Capture goes by, with "Allow Transparency" on.
+            const float back[4] = {0, 0, 0, settings.idle == kIdleNothing ? 0.0f : 1.0f};
+            context_->ClearRenderTargetView(rtvRaw_.Get(), back);
+            if (picture) idlePicture_.Draw(device_.Get(), context_.Get(), rtvSrgb_.Get(), width_, height_);
             swapChain_->Present(1, 0);
             cleared_ = true;
         }
-        ShowPicture(fullscreen_);
+        ShowPicture(show);
+    }
+    // The one there is, or else the first graphics card's.
+    bool EnsureAnyDevice() {
+        if (deviceReady_) return EnsureDevice(luid_);
+        ComPtr<IDXGIFactory1> factory;
+        ComPtr<IDXGIAdapter1> adapter;
+        DXGI_ADAPTER_DESC1 desc{};
+        return SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapters1(0, &adapter)) && SUCCEEDED(adapter->GetDesc1(&desc)) &&
+               EnsureDevice(desc.AdapterLuid);
     }
     void ShowPicture(bool show) {
         if (show == pictureShown_) return;
@@ -1097,6 +1157,7 @@ private:
         if (!EnsureTarget() || width_ == 0 || height_ == 0) return;
         limiter_.Drawing();
         cleared_ = false;
+        idlePicture_.Unload();
 
         const pox::Quat source = pox::Normalize({info.orientation[0], info.orientation[1], info.orientation[2], info.orientation[3]});
         // Time the smoothing by this window's refresh, not by source frames. A 90 Hz game shown on a 60 Hz monitor
@@ -1209,7 +1270,7 @@ private:
     // it moves past the edge of the screen instead, where Windows keeps drawing it. To the player it's the same: another
     // window comes to the front, and the taskbar button brings this one back.
 
-    static constexpr UINT kStepAside = WM_APP + 1;
+    static constexpr UINT kStepAside = WM_APP + 1, kPicturePicked = WM_APP + 2;
 
     void StepAside() {
         // Something else may have really minimized it (Win+D, another program): bring it back unseen first.
@@ -1349,6 +1410,9 @@ private:
             case kStepAside:
                 if (self && (self->aside_ || IsIconic(hwnd))) self->StepAside();
                 return 0;
+            case kPicturePicked:
+                if (const std::unique_ptr<std::wstring> path(reinterpret_cast<std::wstring*>(lp)); self && path) self->IdlePicturePicked(*path);
+                return 0;
             case WM_DISPLAYCHANGE:
                 if (self && self->aside_) PostMessageW(hwnd, kStepAside, 0, 0);  // the edge of the screen may have moved
                 return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1394,7 +1458,10 @@ private:
     uint64_t lastSteamVRCheckMs_ = 0;
     DWORD compositorPid_ = 0;
     uint64_t lastCompositorCheckMs_ = 0;
-    bool cleared_ = false;
+    bool cleared_ = false;  // what's shown without a game is drawn
+    pox::IdlePicture idlePicture_;
+    bool idlePictureBad_ = false;  // it can't be read
+    bool pickingPicture_ = false;  // the player is choosing one
     HWND hwnd_ = nullptr, picture_ = nullptr;  // the window, and the picture in it
     bool pictureShown_ = false;
     bool running_ = true;
@@ -1439,6 +1506,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             CloseHandle(old);
         }
     }
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // for the picture decoders
     std::function<void()> afterClosing;
     {
         Viewer viewer;

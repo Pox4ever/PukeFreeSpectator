@@ -26,21 +26,27 @@ public static class U {
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref G g);
+  public static bool HasMouse(IntPtr h) { uint q; var g = new G(); g.size = Marshal.SizeOf(typeof(G)); return GetGUIThreadInfo(GetWindowThreadProcessId(h, out q), ref g) && g.capture == h; }
+  struct G { public int size, flags; public IntPtr active, focus, capture, menu, move, caret; public R r; }
   public struct R { public int l, t, r, b; }
   public struct P { public int x, y; }
 }
 "@
 [U]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 $env:POX_VIEWER_TEST_DIR = $Settings; $env:POX_CAPTURE_TEST_SUFFIX = '.paneltest';
-$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur','ResetGame','Tab','Resized','FrameRate','Updates','UpdateNow') { $cmd[$n] = $i; $i++ }
+$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur','ResetGame','Tab','Resized','FrameRate','Updates','UpdateNow','Idle','IdlePicture') { $cmd[$n] = $i; $i++ }
 $script:fail = 0
 $checkProfiles = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'test_profiles.ps1'
 function Win($class) { $h = [IntPtr]::Zero; while (($h = [U]::FindWindowExW([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) { $q = 0; [U]::GetWindowThreadProcessId($h, [ref]$q) | Out-Null; if ($q -eq $script:p.Id) { return $h } } }
 function Start-It { $script:p = Start-Process $Exe -PassThru; Start-Sleep -Seconds 2; $script:panel = Win 'PoxVrControls'; $script:main = Win 'PoxVrViewer.Mozilla' }
 function Stop-It { [U]::PostMessageW($script:main, 0x10, 0, 0) | Out-Null; if (-not $script:p.WaitForExit(8000)) { 'did not exit'; $script:fail++; $script:p.Kill() } }
 function Where-Is($n, $ix) { [U]::SendMessageW($script:panel, 0x8029, [IntPtr]($cmd[$n] + 256 * $ix), [IntPtr]::Zero).ToInt64() }
+# Windows cancels a click if another window takes the front before the button is up again, and any program may do that while
+# this runs. So press until the panel holds the mouse; it never does for a switch that's disabled.
+function Press($at) { foreach ($try in 1..5) { [U]::SendMessageW($script:panel, 0x201, 1, $at) | Out-Null; if ([U]::HasMouse($script:panel)) { return } } }
 # On the other tab? Then go there first, as a player would.
-function Click($n, $ix = 0, $dx = 0) { $at = Where-Is $n $ix; if ($at -eq -1 -and $n -ne 'Tab') { foreach ($tab in 0, 1) { Click 'Tab' $tab | Out-Null; $at = Where-Is $n $ix; if ($at -ne -1) { break } } }; if ($at -eq -1) { return $false }; $at = [IntPtr]($at + $dx); [U]::SendMessageW($script:panel, 0x200, 0, $at) | Out-Null; [U]::SendMessageW($script:panel, 0x201, 1, $at) | Out-Null; [U]::SendMessageW($script:panel, 0x202, 0, $at) | Out-Null; Start-Sleep -Milliseconds 60; return $true }
+function Click($n, $ix = 0, $dx = 0) { $at = Where-Is $n $ix; if ($at -eq -1 -and $n -ne 'Tab') { foreach ($tab in 0, 1) { Click 'Tab' $tab | Out-Null; $at = Where-Is $n $ix; if ($at -ne -1) { break } } }; if ($at -eq -1) { return $false }; $at = [IntPtr]($at + $dx); [U]::SendMessageW($script:panel, 0x200, 0, $at) | Out-Null; Press $at; [U]::SendMessageW($script:panel, 0x202, 0, $at) | Out-Null; Start-Sleep -Milliseconds 60; return $true }
 function Key($k) { [U]::PostMessageW($script:panel, 0x100, [IntPtr]$k, 0) | Out-Null; Start-Sleep -Milliseconds 60 }
 function Shot($name) { Start-Sleep -Milliseconds 450; $r = New-Object U+R; [U]::GetWindowRect($script:panel, [ref]$r) | Out-Null; $b = New-Object Drawing.Bitmap ($r.r - $r.l), ($r.b - $r.t); $g = [Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc(); [U]::PrintWindow($script:panel, $dc, 2) | Out-Null; $g.ReleaseHdc($dc); $b.Save("$Dir\$name.png", 'Png'); "  $name $($b.Width)x$($b.Height)" }
 function Ini($k) { $m = Select-String -Path "$Settings\viewer.ini" -Pattern "^$k=(.*)$"; if ($m) { $m.Matches[0].Groups[1].Value } }
@@ -63,6 +69,20 @@ Check "frame rate starts at 60: $(Ini frameRate)" ((Ini 'frameRate') -eq '60')
 Start-It; Click 'FrameRate' 3 | Out-Null; Stop-It; Check "frame rate is $(Ini frameRate)" ((Ini 'frameRate') -eq '120')
 Start-It; Click 'FrameRate' 0 | Out-Null; Stop-It; Check "no limit is $(Ini frameRate)" ((Ini 'frameRate') -eq '0')
 Check "eye is $(Ini eye)" ((Ini 'eye') -eq '1'); Check "outputSize is $(Ini outputSize)" ((Ini 'outputSize') -eq '2'); Check "preset is $(Ini presetName)" ((Ini 'presetName') -eq 'Wide')
+"-- without a game: nothing, black or a picture"
+$pick = "$Settings\pick.ini"; $picture = "$Settings\pause " + [char]0xE9 + [char]0x72AC + '.png'; $bitmap = New-Object Drawing.Bitmap 64, 36; $bitmap.Save($picture, 'Png'); $bitmap.Dispose()
+Check "starts with nothing: $(Ini idle)" ((Ini 'idle') -eq '0')
+Start-It; Click 'Idle' 1 | Out-Null; Check 'no picture to change yet' ((Where-Is 'IdlePicture' 0) -eq -1); Click 'Idle' 2 | Out-Null; Stop-It
+Check "asking for a picture and getting none changes nothing: $(Ini idle)" ((Ini 'idle') -eq '1')
+"[pick]`npath=$picture" | Set-Content $pick -Encoding Unicode
+$before = @(Get-Content "$Settings\viewer.ini" | Where-Object { $_ -notlike 'idle*' })
+Start-It; Click 'Idle' 2 | Out-Null; Start-Sleep -Milliseconds 300; Shot 'idle_picture'; Stop-It
+Check "a picture is chosen, whatever its name: $(Ini idle) $(Ini idlePicture)" ((Ini 'idle') -eq '2' -and (Ini 'idlePicture') -eq $picture)
+Check 'the other settings are as they were' (-not (Compare-Object $before @(Get-Content "$Settings\viewer.ini" | Where-Object { $_ -notlike 'idle*' })))
+Start-It; Click 'Idle' 0 | Out-Null; Click 'Idle' 2 | Out-Null; Stop-It; Check "and remembered: $(Ini idlePicture)" ((Ini 'idle') -eq '2' -and (Ini 'idlePicture') -eq $picture)
+"[pick]`npath=$Settings\gone.png" | Set-Content $pick -Encoding Unicode
+Start-It; Click 'IdlePicture' | Out-Null; Start-Sleep -Milliseconds 300; Shot 'idle_gone'; Click 'Idle' 0 | Out-Null; Stop-It; Check "another one: $(Ini idlePicture)" ((Ini 'idlePicture') -eq "$Settings\gone.png")
+Remove-Item $pick
 "-- Custom: sliders, save, delete"
 Start-It
 Check 'edit a copy' (Click 'EditCopy'); Check 'slider 0' (Click 'Slider' 0); Check 'slider 2, left' (Click 'Slider' 2 -60)

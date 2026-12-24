@@ -124,6 +124,26 @@ inline void MakeUnicodeIni(const std::wstring& path) {
     }
 }
 
+// The same for a file that's already there. Without it, a letter that isn't in the PC's own code page is saved as "?".
+inline void ConvertToUnicodeIni(const std::wstring& path) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return MakeUnicodeIni(path);
+    std::string old;
+    char part[4096];
+    for (size_t n; (n = fread(part, 1, sizeof(part), f)) > 0;) old.append(part, n);
+    fclose(f);
+    if (old.size() >= 2 && old[0] == '\xFF' && old[1] == '\xFE') return;
+    std::wstring text(old.size(), L'\0');
+    text.resize(MultiByteToWideChar(CP_ACP, 0, old.data(), static_cast<int>(old.size()), text.data(), static_cast<int>(text.size())));
+    if (text.empty() && !old.empty()) return;
+    // Beside it first, so that a crash can't leave half a file.
+    const std::wstring fresh = path + L".new";
+    if (_wfopen_s(&f, fresh.c_str(), L"wb") != 0 || !f) return;
+    const wchar_t bom = 0xFEFF;
+    const bool ok = fwrite(&bom, 2, 1, f) == 1 && fwrite(text.data(), 2, text.size(), f) == text.size();
+    if (fclose(f) != 0 || !ok || !MoveFileExW(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(fresh.c_str());
+}
+
 // Takes a profile's text apart. Lines come out as "section.key" in lower case, and value; anything else is skipped.
 inline IniLines ParseProfile(const std::wstring& text) {
     const auto trim = [](std::wstring s) {

@@ -24,7 +24,7 @@ says which one is sending.
 ## Build, test, deploy
 
 `build.cmd` builds everything. It works while the viewer or SteamVR runs (it renames locked files aside), but a running
-program keeps its old copy until restarted. Then run the four tests listed in README.md.
+program keeps its old copy until restarted. Then run the tests listed in README.md.
 
 The controls panel is `src/viewer/panel.h`, drawn with Direct2D in software so that OBS and RTSS can't hook it. After
 changing it, also run `tests/test_panel.ps1` and look at the pictures it takes. The panel is per-monitor DPI aware in a
@@ -69,12 +69,19 @@ back; until then their lines hide any change made to the ready-made profile. The
 what can differ per game, "App" what never does; keep it that way. Every setting has a tip with a suggestion (`TipFor` in
 panel.h; `test_panel.ps1` checks that none is missing).
 
+## While no game is running
+
+`ShowNothing` in viewer.cpp, setting `idle`: transparent (the default), black, or the player's picture or GIF
+(`src/viewer/idle_picture.h`, decoded by Windows). Only the last two need a graphics device before a game starts. The picture is
+let go of while a game shows. `build\test_idle.exe` checks how files are read, and what a recorder gets from a real window.
+
 ## Names
 
 The project was called `pox-vr-tools` until 2026-12-20. Files (`pox_viewer.exe`, `pox_layer.dll`), the window classes and the
 shared memory names still start with `pox`: OBS sources and already installed copies find the viewer by them, so leave
 them. The viewer's window class was `PoxVrViewer` up to 2026.12.24 and is now `PoxVrViewer.Mozilla`, which makes OBS's
-"Automatic" capture work (`kViewerClass`; viewer-wishlist.md, section 4). `src/common/data_dir.h` copies settings over from the old folder the first time; the installers remove the layer's old
+"Automatic" capture work (`kViewerClass`; viewer-wishlist.md, section 4). `src/common/data_dir.h` copies settings over from the
+old folder the first time; the installers remove the layer's old
 registration, since two would load it twice. A layer installed before the rename still reads and logs in
 `%LOCALAPPDATA%\pox-vr-tools`.
 
@@ -231,6 +238,10 @@ light band.
 - **The viewer is never really minimized** (`StepAside`): Windows stops drawing a minimized window, and OBS gets black. It
   moves past the edge of the screen instead. `test_minimize.exe` checks it through Windows.Graphics.Capture.
 - `test_panel.ps1` fails 5 output size checks on a PC whose screens are 1080p: the window can't be 1920x1080 there.
+- Windows cancels a click (`WM_CANCELMODE`) when another window opens or takes the front before the button is up, so two tests
+  side by side made `test_panel.ps1` miss one now and then. It presses again now (`Press`). `test_minimize` still needs the
+  screen to itself.
+- Windows' picture scaler gives blue first whatever it's given: `idle_picture.h` changes the order of the colours last.
 - **Never kill a program that reads the shared frames** (the viewer, `capture_probe`, `seam_lab`; `timeout` kills too). It
   leaves the shared fence at `UINT64_MAX` for good (measured on D3D11 and D3D12; a normal exit doesn't), so waits return
   at once and the reader gets each slot's old picture: exactly 4 frames behind its pose, which looks like no stabilizing

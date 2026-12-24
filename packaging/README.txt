@@ -57,8 +57,13 @@ to use settings you got, copy their text and press "Paste".
 OBS: add a "Window Capture" and pick the PukeFreeSpectator window. The capture method can stay on "Automatic".
 Did OBS lose the picture after an update from version 2026.12.24 or older? Pick the window again in the source's properties,
 once.
-While no game is running, the window is see-through, on your screen and in OBS: put a picture or a "be right back" scene
-below it in OBS's source list, and that shows instead. In fullscreen the window stays black.
+"While no game is running", on the panel's "App" tab, is what the window shows then, on your screen and in OBS:
+- Transparent (how it starts): you see through it. Put a picture or a "be right back" scene below it in OBS's source list, and
+  that shows instead. In fullscreen it's black.
+- Black.
+- Picture: a picture or GIF of yours. It's shown whole, with black around it if its shape is different; parts of it that are
+  transparent are black too. Leave the file where it is, or choose it again.
+A game that sends no picture for a second, like in a long loading screen, counts as no game.
 You can minimize the window: OBS keeps getting the picture. Click it on the taskbar to bring it back.
 "Frame rate" on the panel's "App" tab is the most pictures drawn a second. Set it to what you stream or record at; it starts
 at 60. "No limit" takes about twice as much from the graphics card, and is only for watching on a fast screen.
