@@ -38,11 +38,15 @@ Use
      "waiting for a game"                 nothing captured yet (menus and the SteamVR dashboard aren't captured)
    On a Valve Index, SteamVR games show "(compositor)". It can take up to 20 seconds after SteamVR starts.
 
-Controls: T shows or hides the controls panel. Hold the mouse over a setting to see what it does and what to pick.
+Controls: T shows or hides the controls panel, and brings it to the front if something covers it. While it's
+hidden, a small reminder of that is on the picture; click it to open the panel too. OBS and recordings don't get the reminder.
+Hold the mouse over a setting to see what it does and what to pick.
 Drag the panel's edges to resize it; if it's too small for everything, it scrolls. The presets (Wide, Narrow, Mild, Strong) set how steady the view is;
 "Off" shows your head movement unchanged. "Custom" has sliders: click a preset under "Start from a preset" to load
 its values, adjust them, and save the result under a name if you like. In the panel you can pick your dominant eye, use both eyes for a wider view,
 blur-fill the black edges that appear when you turn fast, and set the output size for OBS.
+With an output size of 720p, 1080p or 1440p the window takes that size and can't be resized, so that OBS always gets the same
+picture. Choose "Window" to resize it by hand.
 "Match the blur at the join" (under Eyes, off by default) helps in games that draw the edges of each eye blurred: there
 something crossing the join between the eyes can look doubled, sharp on one side and smeared on the other.
 
@@ -64,7 +68,10 @@ once.
 - Picture: a picture or GIF of yours. It's shown whole, with black around it if its shape is different; parts of it that are
   transparent are black too. Leave the file where it is, or choose it again.
 A game that sends no picture for a second, like in a long loading screen, counts as no game.
-You can minimize the window: OBS keeps getting the picture. Click it on the taskbar to bring it back.
+The picture and the controls are two windows. If the picture is in your way, click "Hide picture" in the controls, or minimize
+it: OBS keeps getting it. "Show picture", or the picture's window on the taskbar, brings it back.
+Is your screen too small for the output size you chose? Then the picture is smaller while it's on your screen, and has its full
+size while it's hidden. To fill your scene either way, right-click the source in OBS once and choose Transform > Fit to Screen.
 "Frame rate" on the panel's "App" tab is the most pictures drawn a second. Set it to what you stream or record at; it starts
 at 60. "No limit" takes about twice as much from the graphics card, and is only for watching on a fast screen.
 "Game Capture" works too; there, tick "Allow Transparency" for the same effect.

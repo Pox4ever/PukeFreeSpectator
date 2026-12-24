@@ -59,8 +59,8 @@ game's exe name to a list; the [user guide](packaging/README.txt) says where.
 1. Start PukeFreeSpectator. After the first time it opens and closes along with SteamVR, unless you turn that off.
 2. Start SteamVR and a game. The window title says where the picture comes from: `(game)`, `(compositor)` or `(driver)`.
    After SteamVR starts it can take 20 seconds.
-3. In OBS, add a Window Capture and pick the PukeFreeSpectator window. Leave the rest as it is. You can minimize the window: OBS
-   keeps getting the picture.
+3. In OBS, add a Window Capture and pick the PukeFreeSpectator window. Leave the rest as it is. If the picture is in
+   your way, click "Hide picture" in the controls: OBS keeps getting it.
 
 The panel's "View" tab is about the picture and can differ per game; "App" is the same for all games. Hold the mouse over
 a setting to see what it does and what to pick.
@@ -71,7 +71,7 @@ a setting to see what it does and what to pick.
 | `0` to `5` | Off, Wide, Narrow, Mild, Strong, Custom | `D` | Both eyes |
 | `X` | General or this game's settings | `S` | Symmetric view |
 | `U` | Keep the horizon level | `B` | Blur-fill the black edges |
-| | | `G` | Gamma fix |
+| `F` | Fullscreen | `G` | Gamma fix |
 
 **If a game needs every frame it can get,** set "Frame rate" on the "App" tab to 30. With the graphics card full (RTX 5090,
 4608x4896 per eye) the viewer costs the game about 1 to 1.5 ms per frame at 60 pictures a second, and about half of that at
@@ -138,8 +138,8 @@ cd PukeFreeSpectator
 ```
 
 Each test ends with "all passed". They need a real graphics card, but no headset and no SteamVR. `test_minimize` shows a
-viewer window for about 15 seconds; run it by itself, since other windows opening can disturb it. `test_idle` shows some for
-about 40 seconds. After changing the controls panel, also run `tests\test_panel.ps1`: it clicks through the panel and saves
+viewer window for about 20 seconds; run it by itself, since other windows opening can disturb it. `test_idle` shows some for
+about a minute. After changing the controls panel, also run `tests\test_panel.ps1`: it clicks through the panel and saves
 pictures of it. After changing the updater, the installer or the package, run `tests\test_install.ps1` and
 `tests\test_update.ps1`, which updates a viewer from start to finish.
 

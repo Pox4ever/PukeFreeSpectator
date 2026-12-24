@@ -8,6 +8,7 @@
 #include <d3d11_4.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include <share.h>
 #include <shlobj.h>
 #include <wrl/client.h>
 
@@ -65,13 +66,13 @@ void Log(const char* fmt, ...) {
     int primaryError = 0;
     if (!dir.empty()) {
         CreateDirectoryW(dir.c_str(), nullptr);
-        f = _wfopen((dir + L"\\layer.log").c_str(), L"a");
+        f = _wfsopen((dir + L"\\layer.log").c_str(), L"a", _SH_DENYNO);  // _wfopen_s would lock out other games
         if (!f) primaryError = errno;
     }
     bool usedFallback = false;
     if (!f) {  // Keep a record of why the usual log can't be written.
         wchar_t temp[MAX_PATH] = {};
-        if (GetTempPathW(MAX_PATH, temp) > 0) f = _wfopen((std::wstring(temp) + L"PukeFreeSpectator-layer.log").c_str(), L"a");
+        if (GetTempPathW(MAX_PATH, temp) > 0) f = _wfsopen((std::wstring(temp) + L"PukeFreeSpectator-layer.log").c_str(), L"a", _SH_DENYNO);
         usedFallback = f != nullptr;
     }
     if (!f) return;

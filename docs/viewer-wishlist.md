@@ -23,8 +23,30 @@ submitted the image, so this is possible, but it hasn't been requested.
 
 ## 4. Better OBS integration
 
-Built. Use **Game Capture** on `pox_viewer.exe` with OBS's default settings. "Output size" gives OBS a fixed resolution,
-whatever size the window is.
+Built. Use **Game Capture** on `pox_viewer.exe` with OBS's default settings. "Output size" gives OBS a fixed resolution.
+
+Since 2026-12-24 the window is locked to a fixed size: no resizing, maximizing or snapping (`LockOrFreeSize`). Before, it only
+kept its shape, and Window Capture, which gets the window as it is on the screen, got whatever size it was dragged to. If it's
+moved to a monitor with another scaling, it's sized again. The price: no small window on the screen with a 1080p output any more.
+Hiding the picture does that job.
+
+On a 1080p screen a window with a 1080p picture doesn't fit, and it covered the controls, which went away with it when it was
+minimized. So since 2026-12-24:
+
+- The controls are a window of their own, with their own place on the taskbar. They no longer stay on top of the picture: T
+  brings them to the front if something covers them.
+- While they're closed, minimized or behind the picture, "Press T for settings" is in the corner of the picture (`hint.h`). A click
+  on it opens them, since the key only works while the viewer has the keyboard. It's a window of its own above the viewer's:
+  Window and Game Capture don't have it, and Display Capture leaves it out (`WDA_EXCLUDEFROMCAPTURE`).
+- "Hide picture" moves the picture out of sight, as minimizing does. Hidden, it doesn't have to fit on the screen, so it has the
+  whole output size (`MoveOutOfSight`, `WM_GETMINMAXINFO`). `test_minimize` records 1920x1080 that way on a screen it
+  pretends is 900 pixels high.
+- OBS needs two pictures to follow a new size: the first only makes it prepare for that size (`on_frame_arrived` in its
+  winrt-capture.cpp). Without a game nothing in the window changes, so from 720p to 1080p OBS kept a 1281x721 piece of it until
+  something moved. The viewer now refreshes its window six times after a new size (`RefreshNewSize`). `test_idle` checks it with a
+  recorder that works as OBS does (`ObsCapture`).
+- What OBS gets then changes size when the picture is hidden or shown. OBS's "Fit to Screen" evens that out: it gives the source
+  a box as big as the scene.
 
 Tested against OBS 32.2.2 with `fake_game` feeding the real viewer: hooked in 6 of 6 starts in either order, stayed live
 for a 60-second run, recovered after a window resize, and delivered 1920x1080 from a 1280x720 window. The user confirmed

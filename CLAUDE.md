@@ -27,7 +27,8 @@ says which one is sending.
 program keeps its old copy until restarted. Then run the tests listed in README.md.
 
 The controls panel is `src/viewer/panel.h`, drawn with Direct2D in software so that OBS and RTSS can't hook it. After
-changing it, also run `tests/test_panel.ps1` and look at the pictures it takes. The panel is per-monitor DPI aware in a
+changing it, also run `tests/test_panel.ps1` and look at the pictures it takes. The reminder of T on the picture is
+`src/viewer/hint.h`; it's left out of every screenshot unless `POX_VIEWER_TEST_SEE_HINT` is set. The panel is per-monitor DPI aware in a
 process that otherwise isn't, so calls about its window need the `RealPixels` guard.
 
 What must be refreshed after a change:
@@ -74,6 +75,8 @@ panel.h; `test_panel.ps1` checks that none is missing).
 `ShowNothing` in viewer.cpp, setting `idle`: transparent (the default), black, or the player's picture or GIF
 (`src/viewer/idle_picture.h`, decoded by Windows). Only the last two need a graphics device before a game starts. The picture is
 let go of while a game shows. `build\test_idle.exe` checks how files are read, and what a recorder gets from a real window.
+Whatever changes the window's size without a game must also change its picture a few times afterwards (`NewSize`), or OBS keeps
+the old size.
 
 ## Names
 
@@ -236,7 +239,11 @@ light band.
   tests and measuring tools still copy (`Next`). A borrowed slot must be given back on every way out of `RenderLatest`.
   It waits for the graphics card asleep, not by asking over and over.
 - **The viewer is never really minimized** (`StepAside`): Windows stops drawing a minimized window, and OBS gets black. It
-  moves past the edge of the screen instead. `test_minimize.exe` checks it through Windows.Graphics.Capture.
+  moves past the edge of the screen instead, where it has the whole output size even if the screen is smaller.
+  `test_minimize.exe` checks it through Windows.Graphics.Capture.
+- **The controls belong to an invisible window** (`owner_` in panel.h), so they're minimized by themselves. Don't take that owner
+  away: the installers close the viewer with `CloseMainWindow`, which takes the first window without an owner. If that's the
+  controls, only they close, and the viewer gets killed 5 s later (see "Never kill a program" below).
 - `test_panel.ps1` fails 5 output size checks on a PC whose screens are 1080p: the window can't be 1920x1080 there.
 - Windows cancels a click (`WM_CANCELMODE`) when another window opens or takes the front before the button is up, so two tests
   side by side made `test_panel.ps1` miss one now and then. It presses again now (`Press`). `test_minimize` still needs the

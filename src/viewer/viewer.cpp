@@ -35,6 +35,7 @@
 #include "clipboard.h"
 #include "frame_limiter.h"
 #include "game_profiles.h"
+#include "hint.h"
 #include "idle_picture.h"
 #include "panel.h"
 #include "rtss_guard.h"
@@ -287,7 +288,8 @@ public:
         if (!hwnd_) return false;
         picture_ = CreateWindowExW(0, pc.lpszClassName, L"", WS_CHILD, 0, 0, 1280, 720, hwnd_, nullptr, instance, nullptr);
         if (!picture_) return false;
-        if (const OutputSize& out = kOutputSizes[settings.outputSize]; out.width) SizeWindowToOutput(out);  // as it was left last time
+        LockOrFreeSize();  // as it was left last time
+        SizeWindowToOutput();
         ShowWindow(hwnd_, SW_SHOW);
         wchar_t logPath[MAX_PATH] = {};
         if (GetEnvironmentVariableW(L"POX_VIEWER_LOG", logPath, MAX_PATH) > 0 && _wfopen_s(&log_, logPath, L"w") == 0 && log_)
@@ -299,6 +301,10 @@ public:
         updater_.Init(ExeDir(), SettingsDir() + L"\\update");
         if (settings.updates != kUpdateOff) updater_.Check(settings.updates == kUpdateAutomatic);
         CreatePanel(instance);
+        hint_.Create(instance, hwnd_, [this] {
+            TogglePanel();
+            SetForegroundWindow(panel_.hwnd());
+        });
         UpdateTitle();
         if (wcsstr(commandLine, L"--after-update")) SetStatus(L"Updated to " + updater_.Version());
         return true;
@@ -322,6 +328,7 @@ public:
             InterlockedExchange(&h->requestedEye, settings.eye);
             InterlockedExchange(&h->requestBothEyes, settings.bothEyes ? 1 : 0);
             rtssGuard_.Tick();
+            UpdateHint();
             LoadCompositorCapture();
             TrackGame();
             limiter_.Wait(settings.frameRate);
@@ -727,6 +734,7 @@ private:
         s.mirrorFallback = settings.mirrorFallback;
         s.startWithSteamVR = settings.startWithSteamVR;
         s.fullscreen = fullscreen_;
+        s.pictureHidden = aside_;
         for (const OutputSize& o : kOutputSizes) s.outputSizes.push_back({o.name, L""});
         s.outputSize = settings.outputSize;
         for (const FrameRate& r : kFrameRates) s.frameRates.push_back({r.name, L""});
@@ -864,6 +872,11 @@ private:
             case Cmd::PasteGame: PasteGameSettings(); return;
             case Cmd::ResetGame: ResetGameSettings(); return;
             case Cmd::Fullscreen: ToggleFullscreen(); break;
+            case Cmd::HidePicture: aside_ ? ComeBack() : StepAside(); break;
+            case Cmd::Leaving:
+                // Windows would pass the focus on to the picture, out of sight. The next window should have it.
+                if (aside_) SetForegroundWindow(WindowBelow(panel_.hwnd()));
+                return;
             case Cmd::Closed: settings.panelVisible = false; return;
             case Cmd::Resized:
                 settings.panelWidth = index;
@@ -903,16 +916,63 @@ private:
     void SetOutputSize(int index) {
         settings.outputSize = std::clamp(index, 0, kOutputSizeCount - 1);
         needResize_ = true;
-        // The window takes that size on the screen, pixel for pixel, or the largest of the same shape that fits.
-        const OutputSize& out = kOutputSizes[settings.outputSize];
-        if (out.width && !fullscreen_) SizeWindowToOutput(out);
+        if (fullscreen_) return;  // done on the way out of it
+        if (aside_) {
+            Cloak(true);  // a maximized window comes back on the screen for a moment
+            LockOrFreeSize();
+            MoveOutOfSight();
+            Cloak(false);
+            return;
+        }
+        LockOrFreeSize();
+        SizeWindowToOutput();
     }
 
+    // With a fixed output size the player can't resize, maximize or snap the window; with "Window" they can. The picture area
+    // stays as big as it was, though the frame changes.
+    void LockOrFreeSize() {
+        constexpr LONG_PTR kSizing = WS_THICKFRAME | WS_MAXIMIZEBOX;
+        const bool lock = kOutputSizes[settings.outputSize].width != 0;
+        if (lock && IsZoomed(hwnd_)) {
+            ShowWindow(hwnd_, aside_ ? SW_SHOWNOACTIVATE : SW_RESTORE);
+            if (aside_) GetWindowRect(hwnd_, &normal_);
+        }
+        const LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE), wanted = lock ? style & ~kSizing : style | kSizing;
+        if (wanted == style) return;
+        RECT before{}, after{}, window{};
+        GetClientRect(hwnd_, &before);
+        SetWindowLongPtrW(hwnd_, GWL_STYLE, wanted);
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        GetClientRect(hwnd_, &after);
+        GetWindowRect(hwnd_, &window);
+        const int moreW = before.right - after.right, moreH = before.bottom - after.bottom;
+        SetWindowPos(hwnd_, nullptr, 0, 0, window.right - window.left + moreW, window.bottom - window.top + moreH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!aside_) return;
+        normal_.right += moreW;
+        normal_.bottom += moreH;
+    }
+
+    // With a fixed output size the window takes that size on the screen, pixel for pixel, or the largest of the same shape
+    // that fits.
+    //
     // This process isn't DPI aware, so Windows scales its window: at 125%, 1536x864 here is 1920x1080 on the screen. The
     // monitor's size with and without that scaling gives the factor. The frame is measured from the window itself:
     // AdjustWindowRect's idea of it differed a little, and each click shrank the window.
-    void SizeWindowToOutput(const OutputSize& out) {
-        HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    void SizeWindowToOutput(bool onlyIfWrong = false) {
+        if (!kOutputSizes[settings.outputSize].width) return;
+        RECT work{}, window{};
+        const SIZE size = OutputWindowSize(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), true, &work);
+        GetWindowRect(hwnd_, &window);
+        if (onlyIfWrong && window.right - window.left == size.cx && window.bottom - window.top == size.cy) return;
+        // Keep it on the monitor: move it in if the new size would hang off the work area.
+        const int x = std::clamp(window.left, work.left, std::max(work.left, work.right - size.cx));
+        const int y = std::clamp(window.top, work.top, std::max(work.top, work.bottom - size.cy));
+        SetWindowPos(hwnd_, nullptr, x, y, size.cx, size.cy, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    // The window's size, frame included, for a picture of the fixed output size on that monitor.
+    SIZE OutputWindowSize(HMONITOR monitor, bool mustFit, RECT* work) const {
+        const OutputSize& out = kOutputSizes[settings.outputSize];
         MONITORINFO scaled{sizeof(scaled)}, real{sizeof(real)};
         GetMonitorInfoW(monitor, &scaled);
         {
@@ -926,22 +986,31 @@ private:
         GetWindowRect(hwnd_, &window);
         GetClientRect(hwnd_, &client);
         const int frameW = (window.right - window.left) - client.right, frameH = (window.bottom - window.top) - client.bottom;
-        const RECT& work = scaled.rcWork;
+        *work = scaled.rcWork;
+        wchar_t screenHeight[8] = {};  // tests: pretend the screen is this many pixels high
+        if (GetEnvironmentVariableW(L"POX_VIEWER_TEST_SCREEN_HEIGHT", screenHeight, 8) > 0)
+            work->bottom = std::min(work->bottom, work->top + static_cast<LONG>(_wtoi(screenHeight) / scale));
         double w = out.width / scale, h = out.height / scale;
-        const double fit = std::min({1.0, (work.right - work.left - frameW) / w, (work.bottom - work.top - frameH) / h});
-        w *= fit;
-        h *= fit;
-        const int width = static_cast<int>(std::lround(w)) + frameW, height = static_cast<int>(std::lround(h)) + frameH;
-        // Keep it on the monitor: move it in if the new size would hang off the work area.
-        const int x = std::clamp(static_cast<int>(window.left), static_cast<int>(work.left), std::max<int>(work.left, work.right - width));
-        const int y = std::clamp(static_cast<int>(window.top), static_cast<int>(work.top), std::max<int>(work.top, work.bottom - height));
-        if (IsZoomed(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-        SetWindowPos(hwnd_, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        const double fit = mustFit ? std::min({1.0, (work->right - work->left - frameW) / w, (work->bottom - work->top - frameH) / h}) : 1.0;
+        return {std::lround(w * fit) + frameW, std::lround(h * fit) + frameH};
     }
 
+    // If the controls are behind the picture or another window, this brings them to the front.
     void TogglePanel() {
-        settings.panelVisible = !panel_.Visible();
+        settings.panelVisible = !panel_.Visible() || panel_.Covered();
         panel_.Show(settings.panelVisible);
+    }
+
+    // A reminder of T on the picture while the controls are closed, minimized or behind the picture.
+    void UpdateHint() {
+        const uint64_t now = GetTickCount64();
+        if (now - hintCheckedMs_ < 200) return;
+        hintCheckedMs_ = now;
+        const auto behindPicture = [this] {
+            const HWND front = panel_.InFront();
+            return front == hwnd_ || IsChild(hwnd_, front) || hint_.Is(front);
+        };
+        hint_.Show(!aside_ && (!panel_.Visible() || panel_.Minimized() || behindPicture()));
     }
 
     // Loads the capture DLL into SteamVR's compositor once per SteamVR run, while this option is on, unless the capture
@@ -1055,6 +1124,7 @@ private:
     // clicks.
     void ShowNothing() {
         SetSource(Source::None);
+        RefreshNewSize();
         if (settings.idle != kIdlePicture) idlePicture_.Unload();
         const bool picture = settings.idle == kIdlePicture && idlePicture_.Load(settings.idlePicture);
         if (const bool bad = settings.idle == kIdlePicture && !picture; bad != idlePictureBad_) {
@@ -1077,6 +1147,21 @@ private:
             cleared_ = true;
         }
         ShowPicture(show);
+    }
+    // OBS's Window Capture needs two pictures of a window that got another size: the first only makes it prepare for that size,
+    // the next one is taken at it. Without a game nothing in the window changes, so there was no next one, and OBS kept the old
+    // size. So the window changes a few times then: it draws what it shows again, or if that's nothing, its title gets a
+    // space at the end and loses it.
+    void NewSize() {
+        refreshes_ = 6;
+        nextRefreshMs_ = GetTickCount64() + kRefreshMs;
+    }
+    void RefreshNewSize() {
+        if (!refreshes_ || GetTickCount64() < nextRefreshMs_) return;
+        nextRefreshMs_ = GetTickCount64() + kRefreshMs;
+        --refreshes_;
+        if (pictureShown_) cleared_ = false;
+        else SetWindowTextW(hwnd_, (title_ + (refreshes_ % 2 ? L" " : L"")).c_str());
     }
     // The one there is, or else the first graphics card's.
     bool EnsureAnyDevice() {
@@ -1245,12 +1330,15 @@ private:
                                                             : (settings.mirrorFallback || settings.showOverlays ? L"waiting for SteamVR or a game" : L"waiting for a game");
         wchar_t title[200];
         swprintf_s(title, L"PukeFreeSpectator | %s | %s | T: controls", status, settings.presetName.c_str());
+        title_ = title;
         SetWindowTextW(hwnd_, title);
         if (GetTickCount64() > messageUntilMs_) messageUntilMs_ = 0;  // a message has been shown long enough
         SyncPanel();
     }
 
     void ToggleFullscreen() {
+        const bool fromPanel = panel_.Owns(GetForegroundWindow());
+        if (aside_) ComeBack();
         if (!fullscreen_) {
             GetWindowRect(hwnd_, &windowed_);
             MONITORINFO mi{sizeof(mi)};
@@ -1262,15 +1350,21 @@ private:
             SetWindowLongPtrW(hwnd_, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
             SetWindowPos(hwnd_, HWND_NOTOPMOST, windowed_.left, windowed_.top, windowed_.right - windowed_.left,
                          windowed_.bottom - windowed_.top, SWP_FRAMECHANGED);
+            LockOrFreeSize();
+            SizeWindowToOutput(true);
         }
         fullscreen_ = !fullscreen_;
+        if (fromPanel) panel_.Raise();  // the picture has come to the front, over the button that was clicked
     }
 
     // ---- Minimizing ----
     //
     // Windows stops drawing a minimized window, and OBS then gets a black picture. So this window is never left minimized:
     // it moves past the edge of the screen instead, where Windows keeps drawing it. To the player it's the same: another
-    // window comes to the front, and the taskbar button brings this one back.
+    // window comes to the front, and the taskbar button brings this one back. The controls stay where they are, and have a
+    // button that does the same ("Hide picture").
+    //
+    // Out of sight the picture doesn't have to fit on the screen, so with a fixed output size it's always that big.
 
     static constexpr UINT kStepAside = WM_APP + 1, kPicturePicked = WM_APP + 2;
 
@@ -1283,13 +1377,13 @@ private:
         }
         if (!aside_) {
             GetWindowRect(hwnd_, &normal_);
-            const HWND front = GetForegroundWindow();
-            if (front == hwnd_ || panel_.Owns(front)) SetForegroundWindow(WindowBelow());
+            if (GetForegroundWindow() == hwnd_) SetForegroundWindow(WindowBelow(hwnd_));
             aside_ = true;
-            panel_.Show(false);
+            hint_.Show(false);
         }
         MoveOutOfSight();
         if (minimized) Cloak(false);
+        SyncPanel();
     }
 
     void ComeBack() {
@@ -1299,19 +1393,28 @@ private:
             SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
             OffsetRect(&normal_, work.left - normal_.left, work.top - normal_.top);
         }
-        SetWindowPos(hwnd_, HWND_TOP, normal_.left, normal_.top, normal_.right - normal_.left, normal_.bottom - normal_.top, SWP_NOACTIVATE);
-        panel_.Show(settings.panelVisible);
+        // Below the controls while the player is using them, so that it doesn't cover them.
+        const HWND above = panel_.Owns(GetForegroundWindow()) ? panel_.hwnd() : HWND_TOP;
+        SetWindowPos(hwnd_, above, normal_.left, normal_.top, normal_.right - normal_.left, normal_.bottom - normal_.top, SWP_NOACTIVATE);
+        if (!fullscreen_) SizeWindowToOutput(true);
+        SyncPanel();
     }
 
     void MoveOutOfSight() {
         constexpr int kGap = 50;
         const int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
         const int right = left + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom = top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        const int width = normal_.right - normal_.left, height = normal_.bottom - normal_.top;
-        const POINT spots[] = {{normal_.left, bottom + kGap}, {normal_.left, top - height - kGap}, {right + kGap, normal_.top}, {left - width - kGap, normal_.top}};
         // Windows scales the window for the monitor nearest to it, so stay near the same one: another could change the
         // size OBS gets.
         const HMONITOR home = MonitorFromRect(&normal_, MONITOR_DEFAULTTONEAREST);
+        int width = normal_.right - normal_.left, height = normal_.bottom - normal_.top;
+        if (kOutputSizes[settings.outputSize].width && !fullscreen_) {
+            RECT work{};
+            const SIZE whole = OutputWindowSize(home, false, &work);
+            width = whole.cx;
+            height = whole.cy;
+        }
+        const POINT spots[] = {{normal_.left, bottom + kGap}, {normal_.left, top - height - kGap}, {right + kGap, normal_.top}, {left - width - kGap, normal_.top}};
         POINT spot = spots[0];
         for (const POINT& p : spots) {
             const RECT there{p.x, p.y, p.x + width, p.y + height};
@@ -1322,10 +1425,10 @@ private:
         SetWindowPos(hwnd_, HWND_BOTTOM, spot.x, spot.y, width, height, SWP_NOACTIVATE);
     }
 
-    // The window Windows would bring to the front if this one were minimized, or the desktop.
-    HWND WindowBelow() const {
-        for (HWND h = GetWindow(hwnd_, GW_HWNDNEXT); h; h = GetWindow(h, GW_HWNDNEXT)) {
-            if (!IsWindowVisible(h) || IsIconic(h) || panel_.Owns(h) || GetWindowTextLengthW(h) == 0) continue;
+    // The window Windows would bring to the front if `window` were minimized, or the desktop.
+    HWND WindowBelow(HWND window) const {
+        for (HWND h = GetWindow(window, GW_HWNDNEXT); h; h = GetWindow(h, GW_HWNDNEXT)) {
+            if (!IsWindowVisible(h) || IsIconic(h) || h == hwnd_ || GetWindowTextLengthW(h) == 0) continue;
             if (GetWindowLongPtrW(h, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) continue;
             DWORD cloaked = 0;  // e.g. on another virtual desktop
             if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) continue;
@@ -1368,24 +1471,6 @@ private:
         UpdateTitle();
     }
 
-    // With a fixed output size the picture is stretched to the window, so hold the window to its shape.
-    void KeepOutputShape(WPARAM edge, RECT* rect) {
-        const OutputSize& out = kOutputSizes[settings.outputSize];
-        if (!out.width) return;
-        RECT window{}, client{};
-        GetWindowRect(hwnd_, &window);
-        GetClientRect(hwnd_, &client);
-        const int frameW = (window.right - window.left) - client.right, frameH = (window.bottom - window.top) - client.bottom;
-        const int clientW = rect->right - rect->left - frameW, clientH = rect->bottom - rect->top - frameH;
-        if (edge == WMSZ_TOP || edge == WMSZ_BOTTOM) {
-            rect->right = rect->left + MulDiv(clientH, out.width, out.height) + frameW;
-        } else {
-            const int newH = MulDiv(clientW, out.height, out.width) + frameH;
-            if (edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT) rect->top = rect->bottom - newH;
-            else rect->bottom = rect->top + newH;
-        }
-    }
-
     // The mouse is the main window's business.
     static LRESULT CALLBACK PictureProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return msg == WM_NCHITTEST ? HTTRANSPARENT : DefWindowProcW(hwnd, msg, wp, lp);
@@ -1400,10 +1485,17 @@ private:
                     PostMessageW(hwnd, kStepAside, 0, 0);  // once Windows is done minimizing it
                 } else if (self) {
                     self->needResize_ = true;
+                    self->NewSize();
                     SetWindowPos(self->picture_, nullptr, 0, 0, LOWORD(lp), HIWORD(lp), SWP_NOZORDER | SWP_NOACTIVATE);
+                    self->hint_.Follow();
                 }
                 return 0;
+            case WM_MOVE:
+                if (self) self->hint_.Follow();
+                return 0;
             case WM_SYSCOMMAND:
+                // Windows maximizes even a window without that button if another program asks for it.
+                if (self && kOutputSizes[self->settings.outputSize].width && ((wp & 0xFFF0) == SC_MAXIMIZE || (wp & 0xFFF0) == SC_SIZE)) return 0;
                 if (!self || (wp & 0xFFF0) != SC_MINIMIZE) return DefWindowProcW(hwnd, msg, wp, lp);
                 // The taskbar button also sends this when the window is in front. If it's still in front while out of
                 // sight, because no other window would take over, the player wants it back.
@@ -1419,16 +1511,29 @@ private:
                 if (self && self->aside_) PostMessageW(hwnd, kStepAside, 0, 0);  // the edge of the screen may have moved
                 return DefWindowProcW(hwnd, msg, wp, lp);
             case WM_ACTIVATE:
-                if (self && self->aside_ && LOWORD(wp) != WA_INACTIVE && !HIWORD(wp)) self->ComeBack();
+                // When the controls are minimized or closed, Windows passes their focus on to this window. That's not the player
+                // asking for the picture.
+                if (self && self->aside_ && LOWORD(wp) != WA_INACTIVE && !HIWORD(wp) &&
+                    !(lp && reinterpret_cast<HWND>(lp) == self->panel_.hwnd() && (self->panel_.Minimized() || !self->panel_.Visible())))
+                    self->ComeBack();
                 return DefWindowProcW(hwnd, msg, wp, lp);
-            case WM_SIZING:
-                if (self) self->KeepOutputShape(wp, reinterpret_cast<RECT*>(lp));
-                return TRUE;
+            case WM_GETMINMAXINFO:
+                DefWindowProcW(hwnd, msg, wp, lp);
+                // Windows keeps a window from being bigger than the screen, which out of sight it may have to be.
+                if (self && self->aside_) reinterpret_cast<MINMAXINFO*>(lp)->ptMaxTrackSize = {16384, 16384};
+                return 0;
+            case WM_EXITSIZEMOVE:  // dragged to a monitor with another scaling or room, it needs another size
+                if (self && !self->fullscreen_ && !self->aside_) self->SizeWindowToOutput(true);
+                if (self) self->NewSize();  // another scaling changes the size on the screen, without a WM_SIZE
+                return 0;
             case WM_KEYDOWN:
                 if (self) self->OnKey(wp);
                 return 0;
             case WM_DESTROY:
-                if (self) self->running_ = false;
+                if (self) {
+                    self->running_ = false;
+                    self->panel_.Close();
+                }
                 PostQuitMessage(0);
                 return 0;
             default:
@@ -1438,6 +1543,8 @@ private:
 
     std::vector<NamedPreset> presets_;
     pox::ControlPanel panel_;
+    pox::SettingsHint hint_;
+    uint64_t hintCheckedMs_ = 0;
     std::wstring message_;
     uint64_t messageUntilMs_ = 0;
     FILE* log_ = nullptr;
@@ -1469,6 +1576,10 @@ private:
     bool running_ = true;
     bool fullscreen_ = false;
     bool needResize_ = true;
+    static constexpr uint64_t kRefreshMs = 100;
+    int refreshes_ = 0;  // still to come, after a new size
+    uint64_t nextRefreshMs_ = 0;
+    std::wstring title_;
     RECT windowed_{};
     bool aside_ = false;  // out of sight, which is what minimizing does here
     RECT normal_{};       // where it was before that

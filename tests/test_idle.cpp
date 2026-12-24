@@ -212,21 +212,80 @@ bool PictureThere(const Shown& s) {
     return ok;
 }
 
+// The reminder of T is there on the screen, and a recorder of the viewer's window gets what's below it: nothing.
+void CheckHint(const Shown& s) {
+    HWND hint = nullptr;
+    for (int i = 0; i < 30 && !hint; ++i, Sleep(100))
+        for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, L"PoxVrHint", nullptr)) != nullptr;)
+            if (GetWindow(h, GW_OWNER) == s.window && IsWindowVisible(h)) hint = h;
+    Check(hint != nullptr, "a reminder of T on the screen, with the controls hidden");
+    if (!hint) return;
+    RECT h{}, client{};
+    POINT origin{};
+    GetWindowRect(hint, &h);
+    GetClientRect(s.window, &client);
+    ClientToScreen(s.window, &origin);
+    std::vector<std::array<double, 2>> points;
+    for (int i = 1; i < 20; ++i)
+        points.push_back({(h.left + (h.right - h.left) * i / 20.0 - origin.x) / client.right, ((h.top + h.bottom) / 2.0 - origin.y) / client.bottom});
+    int seen = 0;
+    for (const auto& p : s.Look(points)) seen += p.alpha != 0;
+    Check(points[0][0] > 0 && points[0][1] < 1 && seen == 0, "which OBS doesn't get");
+}
+
+// OBS must get each new size, though nothing in the window moves.
+void CheckSizes(const Shown& s) {
+    ObsCapture obs;
+    Check(obs.Start(s.window), "recording as OBS does");
+    obs.Watch(700);
+    bool all = true;
+    const auto follows = [&](const char* what) {
+        int pictures = 0;
+        RECT client{};
+        bool ok = false;
+        const uint64_t start = GetTickCount64();
+        while (!ok && GetTickCount64() < start + 5000) {  // the first time, fullscreen takes over a second
+            pictures += obs.Watch(500);
+            GetClientRect(s.window, &client);
+            ok = obs.width == client.right && obs.height == client.bottom;
+        }
+        printf("    %s: %d pictures, %d ms\n", what, pictures, static_cast<int>(GetTickCount64() - start));
+        if (!ok) printf("    %s: %ldx%ld, OBS has %dx%d after %d pictures\n", what, client.right, client.bottom, obs.width, obs.height, pictures);
+        all = all && ok;
+    };
+    RECT r{};
+    GetWindowRect(s.window, &r);
+    for (const double part : {0.6, 0.8, 1.0}) {
+        SetWindowPos(s.window, nullptr, 0, 0, std::lround((r.right - r.left) * part), std::lround((r.bottom - r.top) * part), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        follows("another size");
+    }
+    PostMessageW(s.window, WM_KEYDOWN, 'F', 0);
+    follows("fullscreen");
+    PostMessageW(s.window, WM_KEYDOWN, 'F', 0);
+    follows("a window again");
+    obs.Stop();
+    Check(all, "OBS follows its size");
+}
+
 void TestWindow(const std::wstring& dir) {
     puts("nothing");
     Shown s = Open(0, L"wide.bmp");
     auto p = s.Look({{0.5, 0.5}, {0.1, 0.1}});
     Check(p[0].alpha == 0 && p[1].alpha == 0, "see-through");
+    CheckHint(s);
+    CheckSizes(s);
     Close(s);
     puts("black");
     s = Open(1, L"");
     p = s.Look({{0.5, 0.5}, {0.1, 0.1}});
     Check(p[0].alpha == 255 && p[0].brightest == 0 && p[1].alpha == 255 && p[1].brightest == 0, "black, and not see-through");
+    CheckSizes(s);
     Close(s);
 
     puts("a picture");
     s = Open(2, L"wide.bmp");
     Check(PictureThere(s), "whole, in the middle, with black around it");
+    CheckSizes(s);
     RECT r{};
     GetWindowRect(s.window, &r);
     SetWindowPos(s.window, nullptr, 0, 0, (r.right - r.left) * 3 / 4, (r.bottom - r.top) * 3 / 4, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);

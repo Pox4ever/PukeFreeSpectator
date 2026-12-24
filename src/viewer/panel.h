@@ -34,7 +34,7 @@ enum class PanelCmd {
     None, Preset, EditCopy, DeletePreset, Eye, BothEyes, AlignSeam, UndoVignette, Upright, Symmetric, Gamma, FillEdges,
     Compositor, ShowOverlays, MirrorFallback, OutputSize, Fullscreen, Slider, BackToDefaults, SavePreset, Closed,
     GameSettings, CopyGame, PasteGame, StartWithSteamVR, StartFrom, MatchBlur, ResetGame, Tab, Resized, FrameRate,
-    Updates, UpdateNow, Idle, IdlePicture,
+    Updates, UpdateNow, Idle, IdlePicture, HidePicture, Leaving,
 };
 
 struct PanelState {
@@ -67,6 +67,7 @@ struct PanelState {
     bool bothEyes = false, alignSeam = false, undoVignette = false, matchBlur = false;
     bool upright = false, symmetric = false, gamma = false, fillEdges = false;
     bool compositor = false, showOverlays = false, mirrorFallback = false, fullscreen = false, startWithSteamVR = false;
+    bool pictureHidden = false;  // out of sight; OBS still gets it
     std::vector<Choice> outputSizes;
     int outputSize = 0;
     std::vector<Choice> frameRates;  // the first is for no limit
@@ -81,10 +82,20 @@ struct PanelState {
     bool operator==(const PanelState&) const = default;
 };
 
+// Calls about the controls' window must be made in real pixels. Windows does that by itself while handling its messages, but the
+// viewer also calls in from its own code, which runs DPI-unaware, where every position would be scaled twice.
+struct RealPixels {
+    DPI_AWARENESS_CONTEXT before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    RealPixels() = default;
+    RealPixels(const RealPixels&) = delete;
+    ~RealPixels() { SetThreadDpiAwarenessContext(before); }
+};
+
 class ControlPanel {
 public:
     // What was clicked: a choice's index, a switch's new state (0 or 1) or a slider's index and position (0 to 1).
-    // Resized: the width and height to give SetSize the next time.
+    // Resized: the width and height to give SetSize the next time. Leaving: this window is in front, and about to be hidden
+    // or minimized.
     using Handler = std::function<void(PanelCmd cmd, int index, float value)>;
 
     ~ControlPanel() {
@@ -99,7 +110,8 @@ public:
         wantedHeight_ = height ? std::max(static_cast<float>(height), kMinHeight) : 0;
     }
 
-    bool Create(HINSTANCE instance, HWND owner, int maxNameLength, Handler handler) {
+    // Opens beside `beside`, but is a window of its own: with its own place on the taskbar, and minimized by itself.
+    bool Create(HINSTANCE instance, HWND beside, int maxNameLength, Handler handler) {
         handler_ = std::move(handler);
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.GetAddressOf())) ||
             FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf()))))
@@ -128,7 +140,10 @@ public:
         wc.lpszClassName = L"PoxVrControls";
         RegisterClassW(&wc);
         const RealPixels real;
-        hwnd_ = CreateWindowExW(kExStyle, wc.lpszClassName, L"PukeFreeSpectator controls", kStyle, 0, 0, 100, 100, owner, nullptr, instance, this);
+        // It belongs to a window nobody sees. Without an owner, Windows could give it to a program that asks for the viewer's
+        // main window: the installers close the viewer that way, and would only close this.
+        owner_ = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+        hwnd_ = CreateWindowExW(kExStyle, wc.lpszClassName, L"PukeFreeSpectator controls", kStyle, 0, 0, 100, 100, owner_, nullptr, instance, this);
         if (hwnd_) {
             // A dark title bar in the panel's own colour (Windows 11; Windows 10 just gets the dark one).
             const BOOL dark = TRUE;
@@ -143,9 +158,9 @@ public:
             editBrush_ = CreateSolidBrush(ToColorref(kControl));
             // Beside the viewer, or at the screen's right edge if there's no room there.
             RECT o{};
-            GetWindowRect(owner, &o);
+            GetWindowRect(beside, &o);
             MONITORINFO mi{sizeof(mi)};
-            GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mi);
+            GetMonitorInfoW(MonitorFromWindow(beside, MONITOR_DEFAULTTONEAREST), &mi);
             SetWindowPos(hwnd_, nullptr, o.right + 8, o.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             dpi_ = static_cast<float>(GetDpiForWindow(hwnd_));
             const int width = OuterSize(Px(width_), 0).cx;
@@ -162,8 +177,28 @@ public:
     bool Owns(HWND h) const { return hwnd_ && (h == hwnd_ || IsChild(hwnd_, h)); }
     bool IsNameBox(HWND h) const { return edit_ && h == edit_; }
     bool Visible() const { return hwnd_ && IsWindowVisible(hwnd_); }
+    bool Minimized() const { return IsIconic(hwnd_); }
     void Show(bool on) {
-        if (hwnd_) ShowWindow(hwnd_, on ? SW_SHOWNOACTIVATE : SW_HIDE);
+        if (!hwnd_) return;
+        if (!on && GetForegroundWindow() == hwnd_) handler_(PanelCmd::Leaving, 0, 0);
+        ShowWindow(hwnd_, on ? SW_SHOWNOACTIVATE : SW_HIDE);
+        if (on) Raise();
+    }
+    void Raise() {
+        if (Visible()) SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    // The window at its middle: this one, or what covers it.
+    HWND InFront() const {
+        const RealPixels real;
+        RECT r{};
+        GetWindowRect(hwnd_, &r);
+        return WindowFromPoint({(r.left + r.right) / 2, (r.top + r.bottom) / 2});
+    }
+    bool Covered() const { return Minimized() || !Owns(InFront()); }
+    // Along with the viewer.
+    void Close() {
+        if (owner_) DestroyWindow(owner_);
+        owner_ = nullptr;
     }
 
     std::wstring Name() const {
@@ -202,7 +237,8 @@ public:
 
 private:
     static constexpr float kMinWidth = 344, kMaxWidth = 600, kMinHeight = 200, kMargin = 12, kPad = 12, kGap = 10, kRow = 33, kChip = 31, kTab = 36;
-    static constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN, kExStyle = 0;
+    static constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN;
+    static constexpr DWORD kExStyle = WS_EX_APPWINDOW;  // on the taskbar, though it has an owner
     static constexpr UINT_PTR kSlideTimer = 1, kTipTimer = 2;
     static constexpr UINT kTipDelayMs = 500;
     static constexpr UINT kTestFindItem = WM_APP + 41;  // tests: where is item (cmd | index << 8)? Answers in client pixels.
@@ -210,15 +246,6 @@ private:
                                                         // item None: is a tip showing?
     static constexpr UINT32 kBack = 0x121418, kCard = 0x1B1E25, kControl = 0x272B34, kHover = 0x323743, kText = 0xE9EBEF, kMuted = 0x9AA2B0,
                             kFaint = 0x6B7383, kAccent = 0x5FE3A1, kOnAccent = 0x0B2417, kAmber = 0xF2B84B, kDanger = 0xF58A8C;
-
-    // Calls about this window must be made in real pixels. Windows does that by itself while handling its messages, but the
-    // viewer also calls in from its own code, which runs DPI-unaware, where every position would be scaled twice.
-    struct RealPixels {
-        DPI_AWARENESS_CONTEXT before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        RealPixels() = default;
-        RealPixels(const RealPixels&) = delete;
-        ~RealPixels() { SetThreadDpiAwarenessContext(before); }
-    };
 
     using Id = std::pair<PanelCmd, int>;
 
@@ -232,6 +259,10 @@ private:
             case PanelCmd::GameSettings:
                 if (first) return {L"The settings for every game that doesn't have its own.", L"Set these to what you like in most games."};
                 return {L"Settings for this game only. Other games don't notice.", L"Use it when one game needs something different. X swaps between the two, to compare."};
+            case PanelCmd::HidePicture:
+                if (state_.pictureHidden) return {L"Brings the picture back on your screen.", L""};
+                return {L"Takes the picture off your screen. OBS keeps getting it.", L"Use it when the picture is in your way, on a small screen for example."};
+            case PanelCmd::Fullscreen: return {L"Fills your screen with the picture, or puts it back in its window. F does the same. If the picture covers these controls, T brings them back.", L""};
             case PanelCmd::ResetGame: return {L"Drops your changes for this game: back to its ready-made settings, or to the general ones if it has none.", L""};
             case PanelCmd::CopyGame: return {L"Copies this game's settings as text, to send to someone.", L""};
             case PanelCmd::PasteGame: return {L"Uses settings someone sent you. Copy their text first. It says itself which game it's for.", L""};
@@ -266,8 +297,8 @@ private:
             case PanelCmd::Gamma: return {L"Corrects a picture that's much darker or paler than in the headset.", L"Off, unless the picture looks wrong."};
             case PanelCmd::Eye: return {L"The eye whose picture is used for most of the view.", L"The one you aim with, so that sights line up for your viewers too."};
             case PanelCmd::OutputSize:
-                if (first) return {L"The picture is as big as you make the window.", L"Fine for watching on your own screen."};
-                return {L"Always draws at this size, so that OBS gets a steady picture, and sizes the window to match.", L"The size you stream or record at."};
+                if (first) return {L"The picture is as big as you make the window. Drag its edges to resize it.", L"Fine for watching on your own screen."};
+                return {L"Always draws at this size, so that OBS gets a steady picture. The window takes that size too, and can't be resized.", L"The size you stream or record at."};
             case PanelCmd::FrameRate:
                 if (first) return {L"Draws every picture the game makes. Takes the most from the graphics card.", L"Only for watching on a screen faster than 60 Hz. For a 60 fps stream, 60."};
                 return {L"Draws at most this many pictures a second, evenly spaced. Fewer leaves more of the graphics card for the game.",
@@ -352,8 +383,11 @@ private:
         };
 
         open(nullptr);
-        items_.push_back({Kind::Status, {in, y, inRight - 92, y + 28}, PanelCmd::None, 0, state_.status});
-        button(state_.fullscreen ? L"Window" : L"Fullscreen", PanelCmd::Fullscreen, inRight - 84, inRight, 28);
+        items_.push_back({Kind::Status, {in, y, inRight, y + 28}, PanelCmd::None, 0, state_.status});
+        y += 34;
+        const float middle = (in + inRight) / 2;
+        button(state_.pictureHidden ? L"Show picture" : L"Hide picture", PanelCmd::HidePicture, in, middle - 3, 28);
+        button(state_.fullscreen ? L"Window" : L"Fullscreen", PanelCmd::Fullscreen, middle + 3, inRight, 28);
         y += 28;
         close(10);
 
@@ -480,6 +514,7 @@ private:
 
     // Sizes the window to what was laid out, or to the screen with scrolling.
     void FitWindow() {
+        if (IsIconic(hwnd_)) return;  // once it's back
         MONITORINFO mi{sizeof(mi)};
         GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi);
         const int chrome = OuterSize(0, 0).cy;
@@ -960,10 +995,22 @@ private:
                 return 0;
             }
             case WM_SIZE:
+                if (wp == SIZE_MINIMIZED) {
+                    minimized_ = true;
+                    return 0;
+                }
                 // Windows sends this when the window is first shown too, with nothing changed.
-                if (shown_ && !fitting_ && wp == SIZE_RESTORED && lp != size_) TakeSize();
+                if (shown_ && !fitting_ && !minimized_ && wp == SIZE_RESTORED && lp != size_) TakeSize();
                 size_ = lp;
+                if (minimized_) {  // what's in it may have changed meanwhile
+                    minimized_ = false;
+                    Arrange();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
                 return 0;
+            case WM_SYSCOMMAND:
+                if ((wp & 0xFFF0) == SC_MINIMIZE && GetForegroundWindow() == hwnd_) handler_(PanelCmd::Leaving, 0, 0);
+                break;
             case WM_CLOSE:
                 Show(false);
                 handler_(PanelCmd::Closed, 0, 0);
@@ -1015,7 +1062,7 @@ private:
     }
 
     Handler handler_;
-    HWND hwnd_ = nullptr, edit_ = nullptr;
+    HWND hwnd_ = nullptr, edit_ = nullptr, owner_ = nullptr;
     HFONT editFont_ = nullptr;
     WNDPROC editProc_ = nullptr;
     HBRUSH editBrush_ = nullptr;
@@ -1028,6 +1075,7 @@ private:
     Id hover_{PanelCmd::None, 0}, pressed_{PanelCmd::None, 0}, focus_{PanelCmd::None, 0};
     float width_ = kMinWidth, wantedHeight_ = 0;  // as the player sized it; no wanted height: fit what's in it
     bool fitting_ = false, sizing_ = false;       // sizing the window ourselves, or the player is
+    bool minimized_ = false;
     LPARAM size_ = 0;                             // the last WM_SIZE's
     bool draggingBar_ = false, overBar_ = false;
     float barGrip_ = 0;  // where on the scroll bar's handle it's held

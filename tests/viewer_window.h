@@ -14,6 +14,7 @@
 
 #include <dwmapi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -162,4 +163,67 @@ private:
     wgc::Direct3D11CaptureFramePool pool_{nullptr};
     wgc::GraphicsCaptureSession session_{nullptr};
     uint32_t lastHash_ = 0;
+};
+
+// Goes by a window's size the way OBS 33's Window Capture does (libobs-winrt/winrt-capture.cpp), "Client Area" on: a picture with
+// a new size only makes it prepare for that size, and the next one is taken at it. A window that then stays as it is never
+// sends that one, and OBS keeps showing the old size.
+class ObsCapture {
+public:
+    bool Start(HWND window) {
+        window_ = window;
+        winrt::com_ptr<ID3D11Device> device;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, device.put(), nullptr, nullptr)))
+            return false;
+        winrt::com_ptr<IInspectable> inspectable;
+        if (FAILED(CreateDirect3D11DeviceFromDXGIDevice(device.as<IDXGIDevice>().get(), inspectable.put()))) return false;
+        device_ = inspectable.as<wgd::Direct3D11::IDirect3DDevice>();
+        const auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        wgc::GraphicsCaptureItem item{nullptr};
+        if (FAILED(interop->CreateForWindow(window, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item)))) return false;
+        size_ = item.Size();
+        pool_ = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(device_, wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size_);
+        session_ = pool_.CreateCaptureSession(item);
+        session_.StartCapture();
+        return true;
+    }
+    void Stop() {
+        if (session_) session_.Close();
+        if (pool_) pool_.Close();
+    }
+    // Takes what comes in `ms`, and returns how many pictures that was.
+    int Watch(int ms) {
+        int frames = 0;
+        for (const uint64_t end = GetTickCount64() + ms; GetTickCount64() < end;) {
+            const auto frame = pool_.TryGetNextFrame();
+            if (!frame) {
+                Sleep(1);
+                continue;
+            }
+            ++frames;
+            const auto surface = frame.Surface().Description();
+            const DPI_AWARENESS_CONTEXT before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            RECT client{}, outer{};
+            POINT corner{};
+            GetClientRect(window_, &client);
+            DwmGetWindowAttribute(window_, DWMWA_EXTENDED_FRAME_BOUNDS, &outer, sizeof(outer));
+            ClientToScreen(window_, &corner);
+            SetThreadDpiAwarenessContext(before);
+            width = std::min<int>(client.right, surface.Width - std::max<int>(0, corner.x - outer.left));
+            height = std::min<int>(client.bottom, surface.Height - std::max<int>(0, corner.y - outer.top));
+            const auto now = frame.ContentSize();
+            if (now == size_) continue;
+            size_ = now;
+            pool_.Recreate(device_, wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size_);
+        }
+        return frames;
+    }
+    int width = 0, height = 0;  // of the picture OBS has now
+
+private:
+    HWND window_ = nullptr;
+    wgd::Direct3D11::IDirect3DDevice device_{nullptr};
+    winrt::Windows::Graphics::SizeInt32 size_{};
+    wgc::Direct3D11CaptureFramePool pool_{nullptr};
+    wgc::GraphicsCaptureSession session_{nullptr};
 };

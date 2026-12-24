@@ -26,6 +26,15 @@ public static class U {
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int c);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool GetWindowDisplayAffinity(IntPtr h, out uint a);
+  [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(P p);
+  public static bool InSight(IntPtr h) { R r; GetWindowRect(h, out r); var p = new P(); p.x = (r.l + r.r) / 2; p.y = (r.t + r.b) / 2; return WindowFromPoint(p) == h; }
+  [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] public static extern IntPtr GetWindowLong(IntPtr h, int i);
   [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref G g);
   public static bool HasMouse(IntPtr h) { uint q; var g = new G(); g.size = Marshal.SizeOf(typeof(G)); return GetGUIThreadInfo(GetWindowThreadProcessId(h, out q), ref g) && g.capture == h; }
   struct G { public int size, flags; public IntPtr active, focus, capture, menu, move, caret; public R r; }
@@ -35,7 +44,7 @@ public static class U {
 "@
 [U]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 $env:POX_VIEWER_TEST_DIR = $Settings; $env:POX_CAPTURE_TEST_SUFFIX = '.paneltest';
-$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur','ResetGame','Tab','Resized','FrameRate','Updates','UpdateNow','Idle','IdlePicture') { $cmd[$n] = $i; $i++ }
+$cmd = @{}; $i = 0; foreach ($n in 'None','Preset','EditCopy','DeletePreset','Eye','BothEyes','AlignSeam','UndoVignette','Upright','Symmetric','Gamma','FillEdges','Compositor','ShowOverlays','MirrorFallback','OutputSize','Fullscreen','Slider','BackToDefaults','SavePreset','Closed','GameSettings','CopyGame','PasteGame','StartWithSteamVR','StartFrom','MatchBlur','ResetGame','Tab','Resized','FrameRate','Updates','UpdateNow','Idle','IdlePicture','HidePicture') { $cmd[$n] = $i; $i++ }
 $script:fail = 0
 $checkProfiles = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'test_profiles.ps1'
 function Win($class) { $h = [IntPtr]::Zero; while (($h = [U]::FindWindowExW([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) { $q = 0; [U]::GetWindowThreadProcessId($h, [ref]$q) | Out-Null; if ($q -eq $script:p.Id) { return $h } } }
@@ -48,7 +57,7 @@ function Press($at) { foreach ($try in 1..5) { [U]::SendMessageW($script:panel, 
 # On the other tab? Then go there first, as a player would.
 function Click($n, $ix = 0, $dx = 0) { $at = Where-Is $n $ix; if ($at -eq -1 -and $n -ne 'Tab') { foreach ($tab in 0, 1) { Click 'Tab' $tab | Out-Null; $at = Where-Is $n $ix; if ($at -ne -1) { break } } }; if ($at -eq -1) { return $false }; $at = [IntPtr]($at + $dx); [U]::SendMessageW($script:panel, 0x200, 0, $at) | Out-Null; Press $at; [U]::SendMessageW($script:panel, 0x202, 0, $at) | Out-Null; Start-Sleep -Milliseconds 60; return $true }
 function Key($k) { [U]::PostMessageW($script:panel, 0x100, [IntPtr]$k, 0) | Out-Null; Start-Sleep -Milliseconds 60 }
-function Shot($name) { Start-Sleep -Milliseconds 450; $r = New-Object U+R; [U]::GetWindowRect($script:panel, [ref]$r) | Out-Null; $b = New-Object Drawing.Bitmap ($r.r - $r.l), ($r.b - $r.t); $g = [Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc(); [U]::PrintWindow($script:panel, $dc, 2) | Out-Null; $g.ReleaseHdc($dc); $b.Save("$Dir\$name.png", 'Png'); "  $name $($b.Width)x$($b.Height)" }
+function Shot($name, $of = $script:panel) { Start-Sleep -Milliseconds 450; $r = New-Object U+R; [U]::GetWindowRect($of, [ref]$r) | Out-Null; $b = New-Object Drawing.Bitmap ($r.r - $r.l), ($r.b - $r.t); $g = [Drawing.Graphics]::FromImage($b); $dc = $g.GetHdc(); [U]::PrintWindow($of, $dc, 2) | Out-Null; $g.ReleaseHdc($dc); $b.Save("$Dir\$name.png", 'Png'); "  $name $($b.Width)x$($b.Height)" }
 function Ini($k) { $m = Select-String -Path "$Settings\viewer.ini" -Pattern "^$k=(.*)$"; if ($m) { $m.Matches[0].Groups[1].Value } }
 function Check($what, $ok) { if (-not $ok) { "FAIL $what"; $script:fail++ } }
 $names = @{ BothEyes='bothEyes'; AlignSeam='alignSeam'; UndoVignette='undoVignette'; MatchBlur='matchBlur'; Upright='keepUpright'; Symmetric='symmetric'; Gamma='gammaFix'; FillEdges='fillEdges'; Compositor='compositorCapture'; ShowOverlays='showOverlays'; MirrorFallback='useMirror'; StartWithSteamVR='startWithSteamVR' }
@@ -101,7 +110,7 @@ Check "Custom kept: $(Ini presetName)" ((Ini 'presetName') -eq 'Custom'); Check 
 "-- keyboard only: shortcut, Tab, Space, slider arrows"
 Start-It
 Key 0x35; [U]::PostMessageW($script:panel, 0x7, 0, 0) | Out-Null
-for ($k = 0; $k -lt 15; $k++) { Key 0x09 }   # Fullscreen, two tabs, six presets, four to start from, two sliders
+for ($k = 0; $k -lt 16; $k++) { Key 0x09 }   # Hide picture, Fullscreen, two tabs, six presets, four to start from, two sliders
 Key 0x27; Key 0x27; Shot 'keyboard'
 $edit = [U]::FindWindowExW($script:panel, [IntPtr]::Zero, 'Edit', [NullString]::Value); $e = New-Object U+R; $o = New-Object U+R
 [U]::GetWindowRect($edit, [ref]$e) | Out-Null; [U]::GetWindowRect($script:panel, [ref]$o) | Out-Null
@@ -118,7 +127,84 @@ foreach ($s in @(@(2, '1920x1080'), @(2, '1920x1080'), @(2, '1920x1080'), @(1, '
 }
 Click 'OutputSize' 2 | Out-Null; Stop-It; Start-It; $got = ClientSize
 Check "opened again with 1080p chosen: window $got, want 1920x1080" ($got -eq '1920x1080')
-Stop-It
+# Resizable edges and a maximize button only without a fixed size.
+function Resizable { ([U]::GetWindowLong($script:main, -16).ToInt64() -band 0x50000) -eq 0x50000 }
+function Locked { ([U]::GetWindowLong($script:main, -16).ToInt64() -band 0x50000) -eq 0 }
+function Tell-Main($m, $w) { [U]::PostMessageW($script:main, $m, [IntPtr]$w, 0) | Out-Null }
+# Going fullscreen takes a while the first time: the graphics card is set up then.
+function Soon([scriptblock]$what) { for ($i = 0; $i -lt 50; $i++) { if (& $what) { return $true }; Start-Sleep -Milliseconds 100 }; $false }
+function Is($size) { (ClientSize) -eq $size }
+function Fullscreen { Tell-Main 0x100 0x46; Check "fullscreen: $(ClientSize)" (Soon { ([U]::GetWindowLong($script:main, -16).ToInt64() -band 0xC00000) -eq 0 }) }
+function Windowed { Tell-Main 0x100 0x46; Check 'out of fullscreen' (Soon { ([U]::GetWindowLong($script:main, -16).ToInt64() -band 0xC00000) -eq 0xC00000 }) }
+Check 'opened again: locked' (Locked)
+Tell-Main 0x112 0xF030; Start-Sleep -Milliseconds 500; Check "maximizing does nothing: $(ClientSize)" (-not [U]::IsZoomed($script:main) -and (Is $got))
+Click 'OutputSize' 0 | Out-Null; Check "'Window' frees it, as big as it was: $(ClientSize)" ((Soon { Resizable }) -and (Is $got))
+Tell-Main 0x112 0xF030; Check 'and it can be maximized' (Soon { [U]::IsZoomed($script:main) })
+Click 'OutputSize' 1 | Out-Null; Check "a fixed size while maximized: $(ClientSize)" ((Soon { Is '1280x720' }) -and (Locked) -and -not [U]::IsZoomed($script:main))
+Fullscreen; Windowed; Check "fullscreen and back: $(ClientSize)" ((Soon { Is '1280x720' }) -and (Locked))
+Click 'OutputSize' 0 | Out-Null; Fullscreen; Click 'OutputSize' 3 | Out-Null; Windowed; Check "chosen during fullscreen: $(ClientSize)" ((Soon { Is '2560x1440' }) -and (Locked))
+Fullscreen; Click 'OutputSize' 0 | Out-Null; Windowed; Check "freed during fullscreen: $(ClientSize)" ((Soon { Resizable }))
+Click 'OutputSize' 2 | Out-Null; Stop-It
+"-- two windows of their own: the picture can be hidden from the controls, and the controls minimized"
+function Hidden { [U]::IsWindowVisible($script:main) -and [U]::MonitorFromWindow($script:main, 0) -eq [IntPtr]::Zero }
+function Controls { [U]::IsWindowVisible($script:panel) -and -not [U]::IsIconic($script:panel) }
+function Controls-Size { $r = New-Object U+R; [U]::GetWindowRect($script:panel, [ref]$r) | Out-Null; "$($r.r - $r.l)x$($r.b - $r.t)" }
+$env:POX_VIEWER_TEST_SCREEN_HEIGHT = '900'  # 1080p doesn't fit on this one
+Start-It; $small = ClientSize; $size = Controls-Size
+Check "installers find the picture's window" ((Get-Process -Id $script:p.Id).MainWindowHandle -eq $script:main)
+Check 'the controls are on the taskbar and can be minimized' (([U]::GetWindowLong($script:panel, -20).ToInt64() -band 0x40000) -and ([U]::GetWindowLong($script:panel, -16).ToInt64() -band 0x20000))
+Check "the picture is as big as fits: $small" ([int]$small.Split('x')[1] -lt 900 -and [int]$small.Split('x')[1] -gt 700)
+Check 'hide the picture' ((Click 'HidePicture') -and (Soon { Hidden }) -and (Controls)); Shot 'picture_hidden'
+Check "all of 1080p while hidden: $(ClientSize)" (Is '1920x1080')
+Click 'OutputSize' 1 | Out-Null; Check "720p chosen while hidden: $(ClientSize)" ((Soon { Is '1280x720' }) -and (Hidden))
+Click 'OutputSize' 3 | Out-Null; Check "1440p too: $(ClientSize)" ((Soon { Is '2560x1440' }) -and (Hidden))
+Click 'HidePicture' | Out-Null; Check "shown again, as big as fits: $(ClientSize)" ((Soon { -not (Hidden) }) -and (Is $small))
+$env:POX_VIEWER_TEST_SCREEN_HEIGHT = $null; Stop-It; Start-It
+Click 'OutputSize' 0 | Out-Null; Tell-Main 0x112 0xF030; Check 'maximized' (Soon { [U]::IsZoomed($script:main) })
+Click 'HidePicture' | Out-Null; Click 'OutputSize' 1 | Out-Null; Check "a fixed size while hidden and maximized: $(ClientSize)" ((Soon { Is '1280x720' }) -and (Hidden) -and (Locked))
+Click 'OutputSize' 0 | Out-Null; $free = ClientSize; Check "freed while hidden: $free" ((Resizable) -and (Hidden))
+Click 'HidePicture' | Out-Null; Check "and shown at that size: $(ClientSize)" ((Soon { -not (Hidden) }) -and (Is $free) -and (Resizable))
+Click 'OutputSize' 1 | Out-Null; Click 'HidePicture' | Out-Null; Click 'Fullscreen' | Out-Null; Check 'fullscreen brings it back' (Soon { -not (Hidden) -and ([U]::GetWindowLong($script:main, -16).ToInt64() -band 0xC00000) -eq 0 })
+Check 'with the controls still there' (Controls); Click 'HidePicture' | Out-Null; Check 'hidden from fullscreen' (Soon { Hidden })
+Click 'HidePicture' | Out-Null; Windowed; Check "then a window again: $(ClientSize)" (Soon { Is '1280x720' })
+Click 'HidePicture' | Out-Null
+foreach ($how in 'button', 'another program') {
+  Click 'Tab' 0 | Out-Null; [U]::SendMessageW($script:panel, 0x7, 0, 0) | Out-Null; [U]::SetForegroundWindow($script:panel) | Out-Null  # with the focus, if Windows lets it
+  if ($how -eq 'button') { [U]::PostMessageW($script:panel, 0x112, [IntPtr]0xF020, 0) | Out-Null } else { [U]::ShowWindowAsync($script:panel, 6) | Out-Null }
+  Check "the controls minimize ($how)" (Soon { [U]::IsIconic($script:panel) }); Start-Sleep -Milliseconds 500
+  Check "and the picture stays hidden ($how)" (Hidden)
+  if ($how -eq 'button') { [U]::PostMessageW($script:panel, 0x112, [IntPtr]0xF120, 0) | Out-Null; Check 'they come back at once' (Soon { Controls }) }
+}
+Key 0x35; [U]::PostMessageW($script:panel, 0x112, [IntPtr]0xF120, 0) | Out-Null; Check 'they come back' (Soon { Controls }); Start-Sleep -Milliseconds 200
+Check 'with the Custom sliders, chosen meanwhile' ((Click 'Tab' 0) -and (Where-Is 'Slider' 0) -ne -1); Shot 'restored'
+[U]::PostMessageW($script:panel, 0x112, [IntPtr]0xF060, 0) | Out-Null; Check 'the controls close' (Soon { -not (Controls) }); Start-Sleep -Milliseconds 500
+Check 'and the picture stays hidden then too' ((Hidden) -and -not $script:p.HasExited)
+Tell-Main 0x100 0x54; Check 'T opens them' (Soon { Controls })
+Stop-It; Check "minimizing isn't taken for a size of the player's: $(Ini panelHeight)" ((Ini 'panelHeight') -eq '0')
+Start-It; Click 'Preset' 4 | Out-Null; $o = New-Object U+R; [U]::GetWindowRect($script:panel, [ref]$o) | Out-Null
+[U]::SetWindowPos($script:main, [IntPtr]::Zero, $o.l - 300, $o.t - 100, 0, 0, 0x11) | Out-Null  # over the controls
+if (Soon { [U]::InSight($script:main) -or -not [U]::InSight($script:panel) }) { Tell-Main 0x100 0x54; Check 'T brings the controls to the front from behind the picture' ((Soon { [U]::InSight($script:panel) }) -and (Controls)) }
+# Another window may take the front between two presses. Then T brings the controls to the front again instead.
+foreach ($try in 1..3) { Tell-Main 0x100 0x54; Start-Sleep -Milliseconds 400; if (-not (Controls)) { break }; '  still there: covered by another window? Pressing T again' }
+Check 'and hides them from there' (-not (Controls)); Tell-Main 0x100 0x54; Check 'and shows them' (Soon { Controls })
+Click 'OutputSize' 2 | Out-Null; Stop-It
+"-- the reminder of T on the picture, while the controls aren't there"
+function Hint { $h = Win 'PoxVrHint'; if ($h -and [U]::IsWindowVisible($h)) { $h } }
+# Its distance to the picture's lower left corner.
+function Hint-At { $h = New-Object U+R; [U]::GetWindowRect((Win 'PoxVrHint'), [ref]$h) | Out-Null; $c = New-Object U+R; [U]::GetClientRect($script:main, [ref]$c) | Out-Null; $p = New-Object U+P; $p.y = $c.b; [U]::ClientToScreen($script:main, [ref]$p) | Out-Null; "$($h.l - $p.x),$($p.y - $h.b)" }
+function Beside { $o = New-Object U+R; [U]::GetWindowRect($script:main, [ref]$o) | Out-Null; [U]::SetWindowPos($script:panel, [IntPtr]::Zero, $o.r + 10, $o.t, 0, 0, 0x11) | Out-Null }
+$env:POX_VIEWER_TEST_SEE_HINT = '1'; Start-It; Click 'OutputSize' 1 | Out-Null; [U]::SetWindowPos($script:main, [IntPtr]::Zero, 60, 60, 0, 0, 0x15) | Out-Null; Beside; [U]::PostMessageW($script:panel, 0x112, [IntPtr]0xF060, 0) | Out-Null  # their close button
+Check 'there when the controls are hidden' (Soon { Hint }); $at = Hint-At; "  $at from the corner"; Shot 'hint' (Win 'PoxVrHint')
+Check "in the picture's corner: $at" ([int]$at.Split(',')[0] -in 10..60 -and [int]$at.Split(',')[1] -in 10..60)
+[U]::SetWindowPos($script:main, [IntPtr]::Zero, 160, 140, 0, 0, 0x15) | Out-Null; Check "it moves along: $(Hint-At)" ((Hint-At) -eq $at)
+[U]::SendMessageW((Win 'PoxVrHint'), 0x202, 0, [IntPtr](5 + 5 * 65536)) | Out-Null; Check 'a click on it opens the controls' (Soon { Controls }); Beside; [U]::SetForegroundWindow($script:panel) | Out-Null
+Check 'and then it goes' (Soon { -not (Hint) })
+$o = New-Object U+R; [U]::GetWindowRect($script:panel, [ref]$o) | Out-Null; [U]::SetWindowPos($script:main, [IntPtr]::Zero, $o.l - 300, $o.t + 10, 0, 0, 0x11) | Out-Null
+Check 'there when the picture covers them' (Soon { Hint }); [U]::SetWindowPos($script:main, [IntPtr]::Zero, 160, 140, 0, 0, 0x11) | Out-Null; Beside; [U]::SetForegroundWindow($script:panel) | Out-Null
+[U]::ShowWindowAsync($script:panel, 6) | Out-Null; Check 'there when they are minimized' (Soon { Hint })
+Tell-Main 0x112 0xF020; Check 'not while the picture is out of sight' ((Soon { Hidden }) -and (Soon { -not (Hint) }))
+$env:POX_VIEWER_TEST_SEE_HINT = $null; Stop-It
+Start-It; $a = 0; [U]::GetWindowDisplayAffinity((Win 'PoxVrHint'), [ref]$a) | Out-Null; Check "left out of screen recordings: $a" ($a -eq 0x11); Click 'OutputSize' 2 | Out-Null; Stop-It
 "-- focus ring, small screen with scrolling, live source"
 Start-It; Click 'Preset' 5 | Out-Null; Key 0x09; Key 0x09; Shot 'focus'; Stop-It
 $env:POX_VIEWER_TEST_SCREEN_HEIGHT = '600'
@@ -136,6 +222,7 @@ Start-It; Click 'Preset' 5 | Out-Null
 Check 'App settings are not on View' ((Where-Is 'Compositor' 0) -eq -1 -and (Where-Is 'Gamma' 0) -ne -1)
 foreach ($n in 'Upright', 'BothEyes', 'AlignSeam', 'UndoVignette', 'MatchBlur', 'Symmetric', 'FillEdges', 'Gamma') { Check "$n has a tip with a suggestion" ((Tip $n) -eq 2) }
 0..5 | ForEach-Object { Check "preset $_ has a tip with a suggestion" ((Tip 'Preset' $_) -eq 2) }; 0..3 | ForEach-Object { Check "slider $_ too" ((Tip 'Slider' $_) -eq 2) }
+Check 'Hide picture has a tip with a suggestion, and Fullscreen one' ((Tip 'HidePicture') -eq 2 -and (Tip 'Fullscreen') -eq 1)
 foreach ($n in 'SavePreset', 'BackToDefaults') { Check "$n has a tip" ((Tip $n) -eq 1) }
 Tip 'Symmetric' | Out-Null; Shot 'tip_symmetric'; Tip 'Slider' 3 | Out-Null; Shot 'tip_crop'
 Click 'Tab' 1 | Out-Null; Check 'and the other way round' ((Where-Is 'Compositor' 0) -ne -1 -and (Where-Is 'Gamma' 0) -eq -1); Shot 'app'
