@@ -192,6 +192,9 @@ Shown Open(int idle, const std::wstring& picture, const char* more = "") {
     s.process = Start(g_job, L"\"" + g_viewer + L"\"", &pid);
     for (int i = 0; s.process && i < 100 && !(s.window = ViewerWindow(pid)); ++i) Sleep(50);
     Sleep(1200);
+    // It's see-through until there's something to show, which takes longer on a busy PC.
+    const bool shows = idle == 1 || (idle == 2 && GetFileAttributesW((g_dir + picture).c_str()) != INVALID_FILE_ATTRIBUTES);
+    for (int i = 0; shows && i < 50 && s.Look({{0.5, 0.5}})[0].alpha != 255; ++i) Sleep(100);
     return s;
 }
 void Close(Shown& s) {

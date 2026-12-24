@@ -876,13 +876,15 @@ private:
 
     // The answer comes as kPicturePicked, once the player has chosen. Tests can't answer a dialog: they leave the path in a file.
     void PickIdlePicture() {
-        if (pickingPicture_) return;
-        pickingPicture_ = true;
+        // Not twice for a double click, nor while it's open: Windows disables the panel then. Waiting for the answer instead
+        // would ignore clicks right after "Cancel", as that takes Windows up to half a second.
+        const uint64_t now = GetTickCount64();
+        if (now - askedForPictureMs_ < 1500 || !IsWindowEnabled(panel_.hwnd())) return;
+        askedForPictureMs_ = now;
         if (const std::wstring test = TestSettingsDir(); !test.empty()) IdlePicturePicked(pox::IniText(test + L"\\pick.ini", L"pick", L"path"));
         else pox::AskForPicture(panel_.hwnd(), hwnd_, kPicturePicked);
     }
     void IdlePicturePicked(const std::wstring& path) {
-        pickingPicture_ = false;
         if (path.empty()) return;
         settings.idlePicture = path;
         settings.idle = kIdlePicture;
@@ -1461,7 +1463,7 @@ private:
     bool cleared_ = false;  // what's shown without a game is drawn
     pox::IdlePicture idlePicture_;
     bool idlePictureBad_ = false;  // it can't be read
-    bool pickingPicture_ = false;  // the player is choosing one
+    uint64_t askedForPictureMs_ = 0;
     HWND hwnd_ = nullptr, picture_ = nullptr;  // the window, and the picture in it
     bool pictureShown_ = false;
     bool running_ = true;
