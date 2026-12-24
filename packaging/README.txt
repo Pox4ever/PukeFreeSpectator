@@ -54,7 +54,9 @@ and how many you changed; "Reset" puts them back. What's on the panel's "App" ta
 size, is the same for every game. "Copy" puts a game's settings on the clipboard as text, to send to someone else;
 to use settings you got, copy their text and press "Paste".
 
-OBS: add a "Window Capture" of the PukeFreeSpectator window, with capture method "Windows 10 (1903 and up)".
+OBS: add a "Window Capture" and pick the PukeFreeSpectator window. The capture method can stay on "Automatic".
+Did OBS lose the picture after an update from version 2026.12.24 or older? Pick the window again in the source's properties,
+once.
 While no game is running, the window is see-through, on your screen and in OBS: put a picture or a "be right back" scene
 below it in OBS's source list, and that shows instead. In fullscreen the window stays black.
 You can minimize the window: OBS keeps getting the picture. Click it on the taskbar to bring it back.

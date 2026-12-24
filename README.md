@@ -59,8 +59,8 @@ game's exe name to a list; the [user guide](packaging/README.txt) says where.
 1. Start PukeFreeSpectator. After the first time it opens and closes along with SteamVR, unless you turn that off.
 2. Start SteamVR and a game. The window title says where the picture comes from: `(game)`, `(compositor)` or `(driver)`.
    After SteamVR starts it can take 20 seconds.
-3. In OBS, add a Window Capture of the PukeFreeSpectator window, with the capture method "Windows 10 (1903 and up)". You can
-   minimize the window: OBS keeps getting the picture.
+3. In OBS, add a Window Capture and pick the PukeFreeSpectator window. Leave the rest as it is. You can minimize the window: OBS
+   keeps getting the picture.
 
 The panel's "View" tab is about the picture and can differ per game; "App" is the same for all games. Hold the mouse over
 a setting to see what it does and what to pick.
@@ -78,6 +78,14 @@ a setting to see what it does and what to pick.
 30. Most of it is Windows putting the picture on the screen.
 
 ## Something doesn't work?
+
+**OBS shows nothing or black?**
+
+- If it worked before an update: open the source's properties and pick the PukeFreeSpectator window again. That's needed once
+  after updating from version 2026.12.24 or older.
+- With version 2026.12.24 or older, set the source's capture method to "Windows 10 (1903 and up)", or update.
+
+**Anything else?**
 
 Open an [issue](https://github.com/Pox4ever/PukeFreeSpectator/issues) with the game, your headset, what the window title says and
 what you saw. `Collect-Logs.cmd` in the zip puts the logs on your desktop. They can contain your Windows user name (in

@@ -42,7 +42,7 @@ HANDLE Start(HANDLE job, std::wstring command, DWORD* pid) {
 }
 
 HWND ViewerWindow(DWORD pid) {
-    for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, L"PoxVrViewer", nullptr)) != nullptr;) {
+    for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, L"PoxVrViewer.Mozilla", nullptr)) != nullptr;) {
         DWORD owner = 0;
         GetWindowThreadProcessId(h, &owner);
         if (owner == pid) return h;

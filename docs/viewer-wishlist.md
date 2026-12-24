@@ -44,6 +44,22 @@ which needs its "Allow Transparency"; that's not tried in OBS.
 
 A game that sends nothing for a second, as in a long loading screen, counts as waiting. That used to be black.
 
+### Window Capture on "Automatic" (2026-12-24)
+
+OBS's Window Capture starts on the capture method "Automatic", and that gave black. OBS then goes by the window's class name
+(`choose_method` in `window-capture.c`, the same in 30.0.0, 33.0.3 and today's source): "Chrome" or "Mozilla" anywhere in it,
+or one of a list of whole names, gets Windows.Graphics.Capture. Everything else gets BitBlt, which can't see a picture drawn by
+the graphics card. So the viewer's window class is now `PoxVrViewer.Mozilla`.
+
+Checked in OBS 33.0.3 with a new source and nothing changed but the window: the old name gives black, the new one the moving
+picture. Other ways that were looked at:
+
+- **`SDL_app`**, one of the whole names: OBS finds a window again by its class, and Steam and many games use that one too.
+- **Making BitBlt work:** needs a window with a surface of its own, so no more see-through while waiting for a game.
+
+The cost: a source made with an older version looks for the old class and shows nothing until the window is picked again,
+once. That also goes for Game Capture set to this window.
+
 ### Why Game Capture used to freeze
 
 RivaTuner Statistics Server (RTSS, installed with MSI Afterburner) loads `RTSSHooks64.dll` into every program and patches

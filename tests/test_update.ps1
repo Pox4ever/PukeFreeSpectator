@@ -71,7 +71,7 @@ function Reset-Install($updates) {
 function Viewers { @(Get-Process pox_viewer -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$installed\*" }) }
 function Win($class, $id) { $h = [IntPtr]::Zero; while (($h = [W]::FindWindowExW([IntPtr]::Zero, $h, $class, [NullString]::Value)) -ne [IntPtr]::Zero) { $q = 0; [W]::GetWindowThreadProcessId($h, [ref]$q) | Out-Null; if ($q -eq $id) { return $h } } }
 function Open-It { $p = Start-Process "$installed\pox_viewer.exe" -PassThru; Start-Sleep -Milliseconds 1500; $p }
-function Close-All { foreach ($v in Viewers) { $id = $v.Id; Wait-For { Win 'PoxVrViewer' $id } 5 | Out-Null; $h = Win 'PoxVrViewer' $id; if ($h) { [W]::PostMessageW($h, 0x10, 0, 0) | Out-Null }; if (-not $v.WaitForExit(8000)) { 'did not exit'; $script:fail++; $v.Kill(); $v.WaitForExit() } } }
+function Close-All { foreach ($v in Viewers) { $id = $v.Id; Wait-For { Win 'PoxVrViewer.Mozilla' $id } 5 | Out-Null; $h = Win 'PoxVrViewer.Mozilla' $id; if ($h) { [W]::PostMessageW($h, 0x10, 0, 0) | Out-Null }; if (-not $v.WaitForExit(8000)) { 'did not exit'; $script:fail++; $v.Kill(); $v.WaitForExit() } } }
 function Wait-For([scriptblock]$what, $seconds = 20) { $end = (Get-Date).AddSeconds($seconds); while ((Get-Date) -lt $end) { if (& $what) { return $true }; Start-Sleep -Milliseconds 200 }; $false }
 # Clicks "Updates" (31) or its button (32) on the App tab (28, second), the way test_panel.ps1 does.
 function Click($p, $command, $index = 0) {

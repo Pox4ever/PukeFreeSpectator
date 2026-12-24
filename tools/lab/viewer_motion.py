@@ -8,7 +8,7 @@ from PIL import Image, ImageGrab
 
 user32 = ctypes.windll.user32
 ctypes.windll.shcore.SetProcessDpiAwareness(2)  # real pixels, like the screen grab
-hwnd = user32.FindWindowW("PoxVrViewer", None)
+hwnd = user32.FindWindowW("PoxVrViewer.Mozilla", None)
 if not hwnd:
     sys.exit("No viewer window.")
 r = wt.RECT(); user32.GetClientRect(hwnd, ctypes.byref(r))

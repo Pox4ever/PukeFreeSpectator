@@ -73,7 +73,8 @@ panel.h; `test_panel.ps1` checks that none is missing).
 
 The project was called `pox-vr-tools` until 2026-12-20. Files (`pox_viewer.exe`, `pox_layer.dll`), the window classes and the
 shared memory names still start with `pox`: OBS sources and already installed copies find the viewer by them, so leave
-them. `src/common/data_dir.h` copies settings over from the old folder the first time; the installers remove the layer's old
+them. The viewer's window class was `PoxVrViewer` up to 2026.12.24 and is now `PoxVrViewer.Mozilla`, which makes OBS's
+"Automatic" capture work (`kViewerClass`; viewer-wishlist.md, section 4). `src/common/data_dir.h` copies settings over from the old folder the first time; the installers remove the layer's old
 registration, since two would load it twice. A layer installed before the rename still reads and logs in
 `%LOCALAPPDATA%\pox-vr-tools`.
 

@@ -224,6 +224,12 @@ const SliderDef kSliders[kSliderCount] = {
     {L"Crop (bigger hides the edges)", L"%.1f\u00B0", &pox::Params::cropDeg, 35.0f, 0.1f},
 };
 
+// With its capture method on "Automatic", OBS's Window Capture goes by the window's class name. Only for names it knows
+// does it use Windows.Graphics.Capture; for others it uses BitBlt, which gets black from a window drawn by the graphics
+// card. Any name with "Mozilla" in it counts (choose_method in OBS's window-capture.c), hence the ending. OBS also finds
+// the window again by this name: change it, and everyone has to pick the window anew in OBS.
+constexpr wchar_t kViewerClass[] = L"PoxVrViewer.Mozilla";
+
 class Viewer {
 public:
     Settings settings = LoadSettings();
@@ -236,7 +242,9 @@ public:
         GetEnvironmentVariableW(L"POX_CAPTURE_TEST_SUFFIX", suffix, 32);
         oneViewer_ = CreateMutexW(nullptr, FALSE, (std::wstring(L"Local\\PoxVrTools.Viewer") + suffix).c_str());
         if (GetLastError() == ERROR_ALREADY_EXISTS) {
-            if (HWND other = FindWindowW(L"PoxVrViewer", nullptr)) {
+            HWND other = FindWindowW(kViewerClass, nullptr);
+            if (!other) other = FindWindowW(L"PoxVrViewer", nullptr);  // an older version
+            if (other) {
                 if (IsIconic(other)) ShowWindow(other, SW_RESTORE);
                 SetForegroundWindow(other);
             }
@@ -250,7 +258,7 @@ public:
         wc.hInstance = instance;
         wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));  // viewer.rc
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"PoxVrViewer";
+        wc.lpszClassName = kViewerClass;
         RegisterClassW(&wc);
         WNDCLASSW pc{};
         pc.lpfnWndProc = &Viewer::PictureProc;
