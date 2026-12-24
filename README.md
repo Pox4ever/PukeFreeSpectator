@@ -2,56 +2,106 @@
 
 # PukeFreeSpectator
 
-A stabilized spectator view of a VR game in a desktop window: smooth like a camera instead of shaking with the player's
-head, without SteamVR's overlays. For streaming and recording with OBS. Automatic: no per-game setup.
+A stabilized spectator view of your VR game in a desktop window: smooth like a camera instead of shaking with your head,
+without SteamVR's overlays. For streaming and recording with OBS. Automatic: no per-game setup.
 
-**Status:** works on a Quest 3 through Virtual Desktop and SteamVR. On a **Valve Index**, OpenXR games work; Blade &
-Sorcery (OpenVR) is captured too, but how steady it looks is still to be checked.
+**[Download](https://github.com/Pox4ever/PukeFreeSpectator/releases/latest)** ·
+[User guide](packaging/README.txt) ·
+[Report a problem](https://github.com/Pox4ever/PukeFreeSpectator/issues) ·
+[Buy me a beer](https://ko-fi.com/pox4ever)
 
 <p>
-  <img src="docs/images/panel.png" width="300" alt="The controls panel while a game runs, with that game's own settings">
-  &nbsp;
-  <img src="docs/images/panel-custom.png" width="300" alt="Custom stabilization, started from the Mild preset">
+  <img src="docs/images/panel.png" width="270" alt="The View tab while a game runs, with that game's own settings">
+  <img src="docs/images/panel-custom.png" width="270" alt="Custom stabilization, started from the Mild preset">
+  <img src="docs/images/panel-app.png" width="270" alt="The App tab: main eye, output size, frame rate and updates">
 </p>
 
-*Left: the controls panel while a game runs, using that game's own settings. Right: Custom stabilization, started from
-a preset and adjusted with the sliders.*
+*The controls panel: a game with its own settings, Custom stabilization with its sliders, and the App tab.*
 
 ## What it does
 
-- **Captures the game's own picture**, before SteamVR adds its overlays, and turns it from the pose it was drawn with to
-  a smoothed one. The view stays steady while the player looks around.
-- **Works with any SteamVR game.** The window title says which way the picture arrives:
-
-  | Title says | Games | How |
-  | --- | --- | --- |
-  | `(game)` | OpenXR | A layer inside the game copies each image as the game hands it over |
-  | `(compositor)` | OpenVR | A DLL inside SteamVR's compositor |
-  | `(driver)` | Any, on Quest + Virtual Desktop | A SteamVR driver add-on |
-
-- **Stabilization presets:** Off, Mild, Wide, Narrow, Strong, or Custom with sliders. Custom can start from any preset.
-  Your own presets can be saved.
-- **Both eyes:** the other eye fills the side for a wider view, lined up at the join, with the game's edge darkening
-  undone. For games that draw their eyes' edges blurred, "Match the blur at the join" softens the other eye there too.
+- **Shows the game's own picture**, taken before SteamVR adds its overlays, and turns it from where your head was to a
+  smoothed view. The picture stays steady while you look around.
+- **Works with OpenXR and OpenVR games** in SteamVR, without setting anything up per game.
+- **Stabilization presets:** Off, Mild, Wide, Narrow, Strong, or Custom with sliders. You can save your own.
+- **Both eyes:** the other eye fills the side for a wider view, lined up where the two pictures meet.
 - **Settings per game**, kept apart from the general ones, and shareable as text (Copy / Paste). Some games come with
   ready-made settings in [`profiles`](profiles/README.md).
-- **For OBS:** a fixed output size (720p, 1080p, 1440p), a frame rate limit (60 to start with), blur-filled black edges when the player turns fast, and a
-  fullscreen mode. It can open and close with SteamVR.
+- **For OBS:** a fixed output size (720p, 1080p, 1440p), a frame rate limit, blurred instead of black edges when you turn
+  fast, and see-through while no game is running.
+
+### What it's been tried on
+
+| Headset | OpenXR games | OpenVR games |
+| --- | --- | --- |
+| Quest 3 through Virtual Desktop | Works | Works |
+| Valve Index | Works | Captured, but how steady it looks still needs checking |
+| Others | Should work, not tried | Not tried |
+
+## Install
+
+You need Windows 10 or 11 (64-bit) and SteamVR.
+
+1. Download the zip from the [latest release](https://github.com/Pox4ever/PukeFreeSpectator/releases/latest) and extract all
+   of it.
+2. Double-click `Install.cmd` and allow it as administrator. If Windows says "Windows protected your PC", click "More info",
+   then "Run anyway": the files aren't signed.
+3. Only for a Quest through Virtual Desktop: also run `Capture driver (Quest + Virtual Desktop only).cmd`.
+
+It updates itself from this page's releases: by itself, only when you ask, or not at all ("Updates" on the panel's "App"
+tab). `Uninstall.cmd`, or Windows' Settings > Apps, removes it.
+
+**Online games with anti-cheat:** a small part of this loads into OpenXR games. Leave it out of such a game by adding the
+game's exe name to a list; the [user guide](packaging/README.txt) says where.
 
 ## Use
 
-1. Install (see below) and start PukeFreeSpectator.
-2. Start SteamVR and a game.
-3. In OBS, add a Window Capture of the PukeFreeSpectator window, with the capture method "Windows 10 (1903 and up)".
-   While no game is running it's see-through, so whatever is below it in OBS shows. You can minimize the window: OBS keeps
-   getting the picture.
+1. Start PukeFreeSpectator. After the first time it opens and closes along with SteamVR, unless you turn that off.
+2. Start SteamVR and a game. The window title says where the picture comes from: `(game)`, `(compositor)` or `(driver)`.
+   After SteamVR starts it can take 20 seconds.
+3. In OBS, add a Window Capture of the PukeFreeSpectator window, with the capture method "Windows 10 (1903 and up)". You can
+   minimize the window: OBS keeps getting the picture.
 
 The panel's "View" tab is about the picture and can differ per game; "App" is the same for all games. Hold the mouse over
-a setting to see what it does and what to pick. The panel can be resized, and scrolls if it's too small.
+a setting to see what it does and what to pick.
 
-Keys in the viewer: `T` controls panel, `0`-`5` presets (Off, Wide, Narrow, Mild, Strong, Custom), `E` main eye, `D`
-both eyes, `X` general or this game's settings, `S` symmetric view, `B` blur-fill, `G` gamma fix, `U` level horizon.
-The full user guide is [packaging/README.txt](packaging/README.txt).
+| Key | | Key | |
+| --- | --- | --- | --- |
+| `T` | Show or hide the panel | `E` | Main eye |
+| `0` to `5` | Off, Wide, Narrow, Mild, Strong, Custom | `D` | Both eyes |
+| `X` | General or this game's settings | `S` | Symmetric view |
+| `U` | Keep the horizon level | `B` | Blur-fill the black edges |
+| | | `G` | Gamma fix |
+
+**If a game needs every frame it can get,** set "Frame rate" on the "App" tab to 30. With the graphics card full (RTX 5090,
+4608x4896 per eye) the viewer costs the game about 1 to 1.5 ms per frame at 60 pictures a second, and about half of that at
+30. Most of it is Windows putting the picture on the screen.
+
+## Something doesn't work?
+
+Open an [issue](https://github.com/Pox4ever/PukeFreeSpectator/issues) with the game, your headset, what the window title says and
+what you saw. `Collect-Logs.cmd` in the zip puts the logs on your desktop. They can contain your Windows user name (in
+folder names), so look through them before attaching them: issues are public.
+
+## Buy me a beer
+
+PukeFreeSpectator is free. If it saved your viewers' stomachs, you can buy me a beer:
+
+<p align="center">
+  <a href="https://ko-fi.com/pox4ever"><img src="docs/images/buy-me-a-beer.svg" width="600" alt="Buy me a beer at ko-fi.com/pox4ever"></a>
+</p>
+
+---
+
+# For developers
+
+How a picture gets from the game to the window:
+
+| Title says | Games | How |
+| --- | --- | --- |
+| `(game)` | OpenXR | A layer inside the game copies each image as the game hands it over |
+| `(compositor)` | OpenVR | A DLL inside SteamVR's compositor |
+| `(driver)` | Any, on Quest + Virtual Desktop | A SteamVR driver add-on |
 
 ## Set up a PC to build it
 
@@ -86,10 +136,9 @@ from start to finish.
 
 ## Run it without the zip
 
-For a PC where you also build it, like the one with the Valve Index:
+On a PC where you also build it:
 
-1. Set up the PC and build, as in the two sections above. While the repository is private, `git clone` asks you to sign
-   in to GitHub.
+1. Set up the PC and build, as in the two sections above.
 2. Close all games, open PowerShell **as administrator** in the `PukeFreeSpectator` folder and install the OpenXR part:
 
    ```powershell
@@ -105,22 +154,18 @@ For a PC where you also build it, like the one with the Valve Index:
 
 4. Start an OpenXR game. The window's title should say `(game)`. Then try an OpenVR game: `(compositor)`.
 
-On a Valve Index, leave out the capture driver: it only does something with Virtual Desktop. If something doesn't work
-there, follow the "Valve Index plan" in [CLAUDE.md](CLAUDE.md). On someone else's PC, sign out of GitHub (and Claude) when
-you're done.
+The capture driver only does something with a Quest through Virtual Desktop. If something doesn't work on a Valve Index,
+follow the "Valve Index plan" in [CLAUDE.md](CLAUDE.md).
 
-## Install from a zip
+## Make the zip and publish an update
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\make_package.ps1
 ```
 
-That makes `dist\PukeFreeSpectator-<date>.zip`. Extract it and run `Install.cmd` (asks for administrator rights). The zip's
-`README.txt` is the user guide; its source is [packaging/README.txt](packaging/README.txt).
-
-An installed viewer updates itself from this project's [releases](https://github.com/Pox4ever/PukeFreeSpectator/releases):
-by itself, only when asked, or not at all ("Updates" on the panel's "App" tab). To publish an update, make a release tagged
-`v<version>`, for example `v2026.12.23`, and attach the zip under the name it was given.
+That makes `dist\PukeFreeSpectator-<date>.zip`, with [packaging/README.txt](packaging/README.txt) as its user guide. Installed
+viewers update themselves from this project's releases: make one tagged `v<version>`, for example `v2026.12.23`, and attach
+the zip under the name it was given. "Updates and releases" in [CLAUDE.md](CLAUDE.md) has the rules for versions.
 
 ## Where things are
 
@@ -135,3 +180,14 @@ by itself, only when asked, or not at all ("Updates" on the panel's "App" tab). 
 | `tools/lab` | Scripts that analyze what `capture_probe` records |
 | `docs` | How it was worked out, with measurements |
 | `CLAUDE.md` | Working notes for Claude, including the Valve Index plan |
+
+## Licence
+
+The code is [MIT](LICENSE): use it, change it and share it, as long as the licence text stays with it.
+
+Not covered by it:
+
+- **The logo, the banner and the program's icon** (`docs/images/PS_Logo.jpeg`, `docs/images/PS_Banner.jpeg`,
+  `src/viewer/pukefreespectator.ico`): © 2026 Pox, all rights reserved. If you share a changed version, use your own.
+- **The headers in [`third_party`](third_party/README.md)**, which keep their own licences: OpenVR from Valve and OpenXR from
+  Khronos.

@@ -129,21 +129,12 @@ None of these routes has been tested yet.
 
 ### Chosen first route: OpenXR API layer
 
-A file-name scan of the installed Steam games (2026-11-05) found these runtime libraries:
-
-| Game | Library found | API |
-| --- | --- | --- |
-| Into the Radius 2 | `openxr_loader.dll` | OpenXR |
-| BeamNG.drive | `openxr_loader.dll` | OpenXR |
-| SLEEP AWAKE | `openxr_loader.dll` | OpenXR (engine file, may not be used) |
-| Black Mesa | `openvr_api.dll` | OpenVR |
-| Stellar Blade | `openvr_api.dll`, `OVRPlugin.dll` | Engine files, may not be used |
-
-Metro Awakening and Blade & Sorcery matched none of the searched names, so their API is still unknown.
+Which API a game uses can often be told from its files: `openxr_loader.dll` (Into the Radius 2) means OpenXR, `openvr_api.dll`
+OpenVR. Not always: an engine can bring files its game never uses, and Blade & Sorcery had neither name.
 
 Using SteamVR doesn't limit a game to OpenVR, because OpenXR games can run on SteamVR's OpenXR runtime.
 The same layer would also work on VDXR, which is installed with Virtual Desktop and can serve as a test
-runtime. OpenVR games like Black Mesa need one of the other two routes later.
+runtime. OpenVR games need one of the other two routes later.
 
 Planned shape: a layer inside the game copies the projection layer's eye texture and render pose on
 `xrEndFrame` into a shared texture. A separate viewer app applies the smoothing and warp, then shows the
@@ -165,7 +156,7 @@ working with OpenXR or Easy Anti-Cheat games, so the layer covers OpenXR games i
 
 Not solved yet: hiding overlays in OpenVR games. The candidate is capturing inside `vrcompositor.exe`, which
 receives each game's image before overlays are added and would avoid touching games. It would rely on
-SteamVR internals, could break on updates, and would need reverse engineering (REA and Ghidra).
+SteamVR internals, could break on updates, and would need reverse engineering.
 
 ### Test status
 
@@ -323,7 +314,7 @@ the head pose.
 
 A crash, now fixed: the table search also matched the search's own copy of the reference table on its stack. Normal
 mode only patches slots inside that copy, so nothing happened, but a tracing build patching slots 57 and 67 wrote
-past its end and crashed vrcompositor.exe (access violation, 2026-11-05 20:33). The search now skips that copy and
+past its end and crashed vrcompositor.exe (access violation, 2026-11-05). The search now skips that copy and
 compares all 70 slots, covering every slot any build patches. A file `pox_compositor_trace.txt` beside the DLL's log turns
 on the event trace; containing "binds", it traces where game images are bound, copied or resolved.
 
@@ -385,7 +376,7 @@ On this PC (SteamVR 2.18.4 logs, 2026-11-05): the compositor reports "Headset is
 Desktop's driver implements `IVRDriverDirectModeComponent_009`. VD itself logs "Installing
 IVRServerDriverHost::TrackedDeviceAdded hook" and "Shimming new TrackedDeviceClass_HMD with CHMDShimDriver": it wraps the
 headset's driver as it's added, the same technique a capture driver would use one level further in. Error 475
-(`VRInitError_Compositor_CreateDriverDirectModeResolveTextures`) also appeared at 20:14 and 20:40, so it's an occasional
+(`VRInitError_Compositor_CreateDriverDirectModeResolveTextures`) also appeared twice that day, so it's an occasional
 start-up failure of this setup, not caused by the capture DLL.
 
 Unknown: whether SteamVR passes VD's driver the game and overlays as separate layers, or composites them first. The
@@ -432,18 +423,9 @@ in layer 1, the submitted image is the one before the current swap-chain index, 
 OpenVR's `GetProjectionRaw` top/bottom literally: "bottom" is the up tangent. Fixed; on the DLL's B&S recording the
 removable share of the shake goes from 80% to 90%.
 
-### Setup on this PC (2026-11-05)
-
-- SteamVR and the Virtual Desktop driver are installed.
-- The active OpenXR runtime was VDXR at last check. It changed from Meta's during this work.
-- Visual Studio 2022 Build Tools and the Windows SDK are installed.
-- Ghidra 12.2 should be able to run with the installed JDK 25, and would be needed for the compositor work.
-
 ## Method and limits
 
-- REA itself was not run. Its install was blocked by a permission check, and its native analysis needs
-  Ghidra, IDA, Hopper, Kuna, Rizin or objdump, none of which are installed here.
-- A small custom PE parser and x86-64 decoder were used instead. It failed on 1,237 of 150,481 swept
+- A small custom PE parser and x86-64 decoder were used, no decompiler. It failed on 1,237 of 150,481 swept
   instructions, mostly outside the code discussed here.
 - `ovr_*` names in the generated listings are shifted by one entry, because of how the name-to-slot map
   was built. Names here were corrected by checking arguments and struct offsets. For example, the
