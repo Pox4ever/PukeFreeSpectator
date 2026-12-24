@@ -1235,6 +1235,117 @@ static void TestMaskFill(IDXGIAdapter* adapter) {
     }
 }
 
+// Pictures more than twice as fine as the output are copied at half size. That has to give what a drawing four times
+// finer gives when it's averaged down: the scene, the join, the fill and the masks alike. Changing the output's size
+// switches between half and full size, which must not disturb anything.
+static void TestHalfSizeCopy(IDXGIAdapter* adapter) {
+    puts("-- both eyes, drawn at less than half their size");
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    CHECK(SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx)));
+    constexpr UINT kEye = 2048, kW = 640, kH = 360, kFiner = 4;
+    // Typeless pictures read as sRGB, as games' are: averaging them has to happen in linear light.
+    D3D11_TEXTURE2D_DESC d{};
+    d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    d.SampleDesc.Count = 1;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11Texture2D> eyeTex[2], out[2];
+    ComPtr<ID3D11RenderTargetView> eyeRtv[2], outRtv[2];
+    ComPtr<ID3D11ShaderResourceView> eyeSrv[2];
+    for (int i = 0; i < 2; ++i) {
+        d.Width = d.Height = kEye;
+        CHECK(SUCCEEDED(device->CreateTexture2D(&d, nullptr, &eyeTex[i])));
+        CHECK(SUCCEEDED(device->CreateRenderTargetView(eyeTex[i].Get(), &rd, &eyeRtv[i])));
+        CHECK(SUCCEEDED(device->CreateShaderResourceView(eyeTex[i].Get(), &sd, &eyeSrv[i])));
+        d.Width = i == 0 ? kW : kW * kFiner;
+        d.Height = i == 0 ? kH : kH * kFiner;
+        CHECK(SUCCEEDED(device->CreateTexture2D(&d, nullptr, &out[i])));
+        CHECK(SUCCEEDED(device->CreateRenderTargetView(out[i].Get(), &rd, &outRtv[i])));
+    }
+    WorldScene scene;
+    CHECK(scene.Init(device.Get()));
+    const pox::TanFov fov[2] = {{-1.376f, 0.839f, 0.966f, -1.428f}, {-0.839f, 1.376f, 0.966f, -1.428f}};
+    const float pos[2][3] = {{-0.032f, 0, 0}, {0.032f, 0, 0}};
+    const D3D11_VIEWPORT eyeVp{0, 0, static_cast<float>(kEye), static_cast<float>(kEye), 0, 1};
+    ID3D11RenderTargetView* none = nullptr;
+    for (int e = 0; e < 2; ++e) {
+        const float dim[4] = {e == 0 ? -1.0f : 1.0f, 1e-4f, 1.0f, 0.12f};  // a black mask on each eye's outer side
+        scene.Draw(ctx.Get(), eyeRtv[e].Get(), eyeVp, pox::Quat{}, fov[e], pos[e], 3.0f, dim, true);
+    }
+    ctx->OMSetRenderTargets(1, &none, nullptr);
+    const auto linear = [](uint8_t v) { return v <= 10 ? v / 255.0 / 12.92 : std::pow((v / 255.0 + 0.055) / 1.055, 2.4); };
+    const auto stored = [](double l) { return static_cast<uint8_t>(std::lround(255 * (l <= 0.0031308 ? 12.92 * l : 1.055 * std::pow(l, 1 / 2.4) - 0.055))); };
+    for (const float turned : {0.0f, 35.0f}) {  // straight ahead, and with the masks and the fill in view
+        const pox::Quat view = pox::FromAxisAngle(0, 1, 0, pox::Radians(turned));
+        pox::WarpRenderer::Eye main;
+        main.srv = eyeSrv[0].Get();
+        main.fov = fov[0];
+        pox::WarpRenderer::SecondEye second;
+        second.srv = eyeSrv[1].Get();
+        second.fov = fov[1];
+        const pox::TanFov covered = pox::PlaceEyes(pox::Quat{}, pos[0], pox::Quat{}, pos[1], view, &main, &second);
+        const pox::TanFov outFov = pox::ComputeOutputFov(covered, 0.0f, true, static_cast<float>(kW) / kH);
+        pox::WarpRenderer warp;
+        CHECK(warp.Init(device.Get()));
+        const auto draw = [&](int target, int times) {
+            const UINT k = target == 0 ? 1 : kFiner;
+            for (int i = 0; i < times; ++i) warp.Render(ctx.Get(), outRtv[target].Get(), kW * k, kH * k, main, outFov, true, &second);
+            ctx->OMSetRenderTargets(1, &none, nullptr);
+            CHECK(warp.CopiedAtHalf() == (target == 0));
+            return ReadBack(device.Get(), ctx.Get(), out[target].Get());
+        };
+        const auto first = draw(0, 90);
+        const auto fine = draw(1, 90);
+        const auto again = draw(0, 1);
+        std::vector<Rgba> truth(first.size());
+        for (UINT y = 0; y < kH; ++y) {
+            for (UINT x = 0; x < kW; ++x) {
+                double sum[3] = {};
+                for (UINT j = 0; j < kFiner * kFiner; ++j) {
+                    const Rgba& p = fine[static_cast<size_t>(y * kFiner + j / kFiner) * kW * kFiner + x * kFiner + j % kFiner];
+                    sum[0] += linear(p.r);
+                    sum[1] += linear(p.g);
+                    sum[2] += linear(p.b);
+                }
+                const double n = kFiner * kFiner;
+                truth[static_cast<size_t>(y) * kW + x] = Rgba{stored(sum[0] / n), stored(sum[1] / n), stored(sum[2] / n), 255};
+            }
+        }
+        // Also with both averaged over blocks of 8 x 8, where the finest grain no longer counts: a wrong mip level or
+        // averaging in the wrong light shows there.
+        const auto blocks = [&](const std::vector<Rgba>& from) {
+            std::vector<Rgba> to;
+            for (UINT y = 0; y + 8 <= kH; y += 8) {
+                for (UINT x = 0; x + 8 <= kW; x += 8) {
+                    double sum[3] = {};
+                    for (UINT j = 0; j < 64; ++j) {
+                        const Rgba& p = from[static_cast<size_t>(y + j / 8) * kW + x + j % 8];
+                        sum[0] += linear(p.r);
+                        sum[1] += linear(p.g);
+                        sum[2] += linear(p.b);
+                    }
+                    to.push_back(Rgba{stored(sum[0] / 64), stored(sum[1] / 64), stored(sum[2] / 64), 255});
+                }
+            }
+            return to;
+        };
+        const double error = MeanDiff(first, truth), coarse = MeanDiff(blocks(first), blocks(truth)), back = MeanDiff(first, again);
+        printf("   turned %.0f degrees: error against a drawing 4 times finer %.2f of 255, %.2f in blocks; after switching to it and back %.3f\n", turned, error,
+               coarse, back);
+        CHECK(error < 0.6);
+        CHECK(coarse < 0.15);
+        CHECK(back < 0.015);
+    }
+}
+
 // What The Midnight Walk's pictures have: a slanted black mask at the outer corner, a rim about 1% wide drawn half as
 // bright, and slightly different colours in the two eyes. The scene is one flat colour, so in the output, turned to
 // where the pictures end, nothing may change abruptly: not at the mask, the rim, the fill or the join.
@@ -2108,6 +2219,7 @@ int wmain(int argc, wchar_t** argv) {
     TestBothEyesWarp(adapter.Get());
     TestDarkEdgeAtJoin(adapter.Get());
     TestMaskFill(adapter.Get());
+    TestHalfSizeCopy(adapter.Get());
     TestNoLinesInFill(adapter.Get());
     TestRoundLensMask(adapter.Get());
     TestGlowAtJoin(adapter.Get());

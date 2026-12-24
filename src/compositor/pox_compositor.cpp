@@ -479,7 +479,7 @@ struct RecordedEye {
     int eye = -1;  // not known yet
 };
 RecordedEye g_recorded[2];
-ID3D11Buffer* g_recordedBuffer = nullptr;  // the eye-sized buffer bound last while recording; only compared until it's used
+ComPtr<ID3D11Buffer> g_recordedBuffer;  // the eye-sized buffer bound last while recording; held, since images may be bound much later
 bool g_readingBack = false;
 uint64_t g_readBackMs = 0;
 int g_readBackTries = 0;
@@ -509,7 +509,7 @@ void OnImagesRecorded(ComPtr<ID3D11Texture2D> (&images)[3], DXGI_FORMAT viewForm
     const uint64_t now = GetTickCount64();
     RecordedEye* r = nullptr;
     for (RecordedEye& known : g_recorded)
-        if (known.buffer.Get() == g_recordedBuffer) r = &known;
+        if (known.buffer == g_recordedBuffer) r = &known;
     if (!r) {
         for (RecordedEye& known : g_recorded)
             if (!r && (!known.buffer || now - known.seenMs > 1000)) r = &known;

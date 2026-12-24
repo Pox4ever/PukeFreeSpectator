@@ -222,6 +222,8 @@ light band.
 - **Don't load test copies of the DLL into a SteamVR someone is playing in without asking**, and give every analysis script
   a time limit. On 2026-12-23 a script with an endless loop took 9 GB, the PC ran out of memory, and SteamVR and the game
   crashed.
+- **`MipCopy`'s levels are counted from the full size** also when it leaves out the largest one (`skip()`), so shaders subtract
+  that when they sample (`cover.zw`, `r0.w`, `r1.w`). `TestHalfSizeCopy` fails if one forgets to.
 - **The viewer borrows the shared pictures** (`CaptureReader::Acquire`/`Release`) and draws from them directly; only the
   tests and measuring tools still copy (`Next`). A borrowed slot must be given back on every way out of `RenderLatest`.
   It waits for the graphics card asleep, not by asking over and over.
@@ -266,4 +268,4 @@ light band.
 - `docs/oculusmirror-analysis.md`: OculusMirror's algorithm, and how the compositor DLL finds frames ("OpenVR games:
   capture inside the compositor"). Read that section before changing the DLL.
 - `docs/viewer-wishlist.md`: the viewer's features, the join between the eyes, vignettes, what was parked, and where the
-  video memory goes (1.2 GB at 4608x4896 per eye is expected, not a leak).
+  video memory goes (0.8 GB at 4608x4896 per eye is expected, not a leak), and what the viewer costs the game.

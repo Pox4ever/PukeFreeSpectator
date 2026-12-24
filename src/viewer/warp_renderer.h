@@ -21,12 +21,14 @@
 
 namespace pox {
 
-// A copy of a picture's used area with a full mip chain, for blurring and for the seam search.
+// A copy of a picture's used area with a full mip chain, for blurring and for the seam search. A picture that's drawn at
+// half its size or smaller is copied at half its size (`half`): that saves three quarters of the copy's memory and most of
+// the work, and looks better, since drawing from the full size would skip texels and make fine detail shimmer.
 class MipCopy {
 public:
     // Copies `srv`'s used area and builds the mips. False if this picture's format can't have mips made. `lens` is the shape
     // of the runtime's black mask, if it's known.
-    bool Prepare(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, float uMax, float vMax, const LensMask* lens = nullptr) {
+    bool Prepare(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* srv, float uMax, float vMax, const LensMask* lens = nullptr, bool half = false) {
         using Microsoft::WRL::ComPtr;
         if (!srv) return false;
         D3D11_SHADER_RESOURCE_VIEW_DESC view{};
@@ -42,26 +44,30 @@ public:
         const UINT width = std::clamp(static_cast<UINT>(td.Width * uMax + 0.5f), 1u, td.Width);
         const UINT height = std::clamp(static_cast<UINT>(td.Height * vMax + 0.5f), 1u, td.Height);
 
-        if (width != width_ || height != height_ || td.Format != format_ || view.Format != viewFormat_) {
-            texture_.Reset();
-            srv_.Reset();
-            rtv_.Reset();
-            ForgetSources();        // the coverage pass needs views of the new textures
-            extents_.Reset();       // and the mask is learned again at the new size
+        const UINT skip = half && width % 2 == 0 && height % 2 == 0 ? 1u : 0u;  // an odd size has no exact half
+        const bool newPicture = width != width_ || height != height_ || td.Format != format_ || view.Format != viewFormat_;
+        if (newPicture) {
+            extents_.Reset();  // the mask is learned again at the new size
             extentsSrv_.Reset();
             extentsUav_.Reset();
             width_ = width;
             height_ = height;
             format_ = td.Format;
             viewFormat_ = view.Format;
+        }
+        if (newPicture || skip != skip_) {
+            texture_.Reset();
+            srv_.Reset();
+            ForgetSources();  // the coverage pass needs views of the new textures
+            skip_ = skip;
             failed_ = true;
             ComPtr<ID3D11Device> device;
             ctx->GetDevice(&device);
             UINT support = 0;
             if (FAILED(device->CheckFormatSupport(view.Format, &support)) || !(support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN)) return false;
             D3D11_TEXTURE2D_DESC d{};
-            d.Width = width;
-            d.Height = height;
+            d.Width = width >> skip;
+            d.Height = height >> skip;
             d.MipLevels = 0;  // full chain
             d.ArraySize = 1;
             d.Format = td.Format;
@@ -78,11 +84,12 @@ public:
                 return false;
             }
             texture_->GetDesc(&d);
-            levels_ = d.MipLevels;
+            levels_ = d.MipLevels + skip;
             failed_ = false;
         }
         if (failed_) return false;
         if (!CopyWithCoverage(ctx, texture.Get(), td, view, width, height, lens)) {
+            if (skip_) return Prepare(ctx, srv, uMax, vMax, lens, false);  // a plain copy can't change the size
             const D3D11_BOX box{0, 0, 0, width, height, 1};
             ctx->CopySubresourceRegion(texture_.Get(), 0, 0, 0, 0, texture.Get(), D3D11CalcSubresource(view.Texture2D.MostDetailedMip, 0, td.MipLevels), &box);
             coverage_ = false;
@@ -91,9 +98,12 @@ public:
         return true;
     }
     ID3D11ShaderResourceView* srv() const { return srv_.Get(); }
+    // The size and the mip levels are those of the full-size picture, also when its largest level is left out: then skip()
+    // is 1, and level n is at n - 1 in srv().
     UINT width() const { return width_; }
     UINT height() const { return height_; }
     UINT levels() const { return levels_; }
+    UINT skip() const { return skip_; }
     // Whether the copy's alpha says how much of each spot is picture (1) rather than the runtime's black mask (0).
     // Averaged down the mip chain, colour / alpha is then the picture's own colour with the mask left out, and a point in
     // the mask can be filled from the picture around it.
@@ -136,7 +146,8 @@ private:
     // Where SteamVR says what shape the mask has, that's used instead, as long as the picture is dark there. Games draw
     // glows over the mask too: in Blade & Sorcery on an Index, 1 to 20 of 255 beside a light, which passed for picture and
     // showed as black patches.
-    // Raw (non-sRGB) views where the format allows, so the colours go across bit for bit.
+    // Raw (non-sRGB) views where the format allows, so the colours go across bit for bit. At half size four texels are
+    // averaged into one, each with its own coverage, which has to happen in linear light as it does for the mips.
     bool CopyWithCoverage(ID3D11DeviceContext* ctx, ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& td, const D3D11_SHADER_RESOURCE_VIEW_DESC& view,
                           UINT width, UINT height, const LensMask* lens) {
         using Microsoft::WRL::ComPtr;
@@ -277,9 +288,9 @@ bool InRim(float2 p) {
     return p.x < reach.x || p.x > reach.y;
 }
 float4 vs_main(uint id : SV_VertexID) : SV_Position { return float4(((id << 1) & 2) * 2.0 - 1, 1 - (id & 2) * 2.0, 0, 1); }
-float4 ps_main(float4 pos : SV_Position) : SV_Target {
-    const float4 c = src.Load(int3(pos.xy, 0));
-    if (InRim(pos.xy)) return float4(0, 0, 0, 0);
+float4 Covered(float2 pos) {
+    const float4 c = src.Load(int3(pos, 0));
+    if (InRim(pos)) return float4(0, 0, 0, 0);
     if (extents[FITS].y > 0.5) {
         // The outermost two texels go too: filtered, they have some of the black in them.
         const float2 e = LensAt(pos.y / size.y) * size.x;
@@ -294,8 +305,13 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
     const bool mask = (left > 2 && pos.x < left + slack) || (right < size.x - 3.0 && pos.x > right - slack);
     return float4(0, 0, 0, mask ? 0 : 1);
 }
+float4 ps_main(float4 pos : SV_Position) : SV_Target { return Covered(pos.xy); }
+float4 ps_half(float4 pos : SV_Position) : SV_Target {
+    const float2 p = floor(pos.xy) * 2 + 0.5;
+    return (Covered(p) + Covered(p + float2(1, 0)) + Covered(p + float2(0, 1)) + Covered(p + float2(1, 1))) / 4;
+}
 )";
-            ComPtr<ID3DBlob> vs, ps, cs, csRim, csTrim, csFits, errors;
+            ComPtr<ID3DBlob> vs, ps, psHalf, cs, csRim, csTrim, csFits, errors;
             D3D11_BUFFER_DESC lb{};
             lb.ByteWidth = LensMask::kRows * 2 * sizeof(float);
             lb.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -319,7 +335,9 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
                 FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "coverage", nullptr, nullptr, "vs_main", "vs_5_0", 0, 0, &vs, &errors)) ||
                 FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "coverage", nullptr, nullptr, "ps_main", "ps_5_0", 0, 0, &ps, &errors)) ||
                 FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vs_)) ||
-                FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &ps_)))
+                FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &ps_)) ||
+                FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "coverage", nullptr, nullptr, "ps_half", "ps_5_0", 0, 0, &psHalf, &errors)) ||
+                FAILED(device->CreatePixelShader(psHalf->GetBufferPointer(), psHalf->GetBufferSize(), nullptr, &psHalf_)))
                 vs_.Reset();
         }
         if (!vs_) return false;
@@ -327,15 +345,17 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
         if (raw != rawFormat_) ForgetSources();
         rawFormat_ = raw;
         if (!rtv_) {
+            const DXGI_FORMAT drawn = skip_ ? view.Format : raw;
             UINT support = 0;
-            if (FAILED(device->CheckFormatSupport(raw, &support)) || !(support & D3D11_FORMAT_SUPPORT_RENDER_TARGET)) return false;
+            if (FAILED(device->CheckFormatSupport(drawn, &support)) || !(support & D3D11_FORMAT_SUPPORT_RENDER_TARGET)) return false;
             D3D11_RENDER_TARGET_VIEW_DESC rd{};
-            rd.Format = raw;
+            rd.Format = drawn;
             rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
             if (FAILED(device->CreateRenderTargetView(texture_.Get(), &rd, &rtv_))) return false;
         }
-        ID3D11ShaderResourceView* const sourceSrv = SourceView(device.Get(), source, view, raw);
-        if (!sourceSrv) return false;
+        const Source* const views = SourceViews(device.Get(), source, view, raw);
+        if (!views) return false;
+        ID3D11ShaderResourceView* const sourceSrv = views->srv.Get();
         const UINT rows = (height + 3) / 4;
         if (!extents_) {
             D3D11_BUFFER_DESC sb{};
@@ -383,15 +403,15 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
         ctx->CSSetUnorderedAccessViews(0, 1, &noTo, nullptr);
         ctx->CSSetShader(nullptr, nullptr, 0);
 
-        const D3D11_VIEWPORT vp{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
+        const D3D11_VIEWPORT vp{0, 0, static_cast<float>(width >> skip_), static_cast<float>(height >> skip_), 0, 1};
         ctx->RSSetViewports(1, &vp);
         ID3D11RenderTargetView* rtv = rtv_.Get();
         ctx->OMSetRenderTargets(1, &rtv, nullptr);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->IASetInputLayout(nullptr);
         ctx->VSSetShader(vs_.Get(), nullptr, 0);
-        ctx->PSSetShader(ps_.Get(), nullptr, 0);
-        ID3D11ShaderResourceView* srvs[3] = {sourceSrv, extentsSrv_.Get(), lensRowsSrv_.Get()};
+        ctx->PSSetShader(skip_ ? psHalf_.Get() : ps_.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* srvs[3] = {skip_ ? views->linear.Get() : sourceSrv, extentsSrv_.Get(), lensRowsSrv_.Get()};
         ctx->PSSetShaderResources(0, 3, srvs);
         ctx->PSSetConstantBuffers(0, 1, &maskCb);
         ctx->Draw(3, 0);
@@ -402,27 +422,29 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
         return true;
     }
 
-    // A view of `source` for the coverage pass. The game's pictures come round in turn, one shared texture per slot, so
-    // each one's view is kept. A view holds its texture, so no other texture can turn up at the same address meanwhile.
-    ID3D11ShaderResourceView* SourceView(ID3D11Device* device, ID3D11Texture2D* source, D3D11_SHADER_RESOURCE_VIEW_DESC view, DXGI_FORMAT raw) {
+    struct Source {
+        ID3D11Texture2D* texture = nullptr;  // only compared, never used: the views hold it
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;     // its colours as they are stored
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> linear;  // and in linear light, for averaging them
+    };
+    // Views of `source` for the coverage pass. The game's pictures come round in turn, one shared texture per slot, so
+    // each one's views are kept. A view holds its texture, so no other texture can turn up at the same address meanwhile.
+    const Source* SourceViews(ID3D11Device* device, ID3D11Texture2D* source, D3D11_SHADER_RESOURCE_VIEW_DESC view, DXGI_FORMAT raw) {
         for (const Source& s : sources_)
-            if (s.texture == source) return s.srv.Get();
+            if (s.texture == source) return &s;
         Source& s = sources_[nextSource_++ % kSources];  // the oldest one goes
         s = {};
+        if (FAILED(device->CreateShaderResourceView(source, &view, &s.linear))) return nullptr;
         view.Format = raw;
         if (FAILED(device->CreateShaderResourceView(source, &view, &s.srv))) return nullptr;
         s.texture = source;
-        return s.srv.Get();
+        return &s;
     }
 
     static constexpr UINT kSources = 4;  // as many as there are slots
-    struct Source {
-        ID3D11Texture2D* texture = nullptr;  // only compared, never used: the view holds it
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
-    };
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv_;
-    UINT width_ = 0, height_ = 0, levels_ = 1;
+    UINT width_ = 0, height_ = 0, levels_ = 1, skip_ = 0;
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN, viewFormat_ = DXGI_FORMAT_UNKNOWN;
     bool failed_ = false;
     bool coverage_ = false, coverageReady_ = false;
@@ -435,7 +457,7 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> extentsSrv_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> extentsUav_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_, psHalf_;
     Source sources_[kSources];
     UINT nextSource_ = 0;
     DXGI_FORMAT rawFormat_ = DXGI_FORMAT_UNKNOWN;
@@ -486,7 +508,8 @@ cbuffer Warp : register(b0) {
     float4 seam;      // x: join width in the main eye's uv, y: other eye present, z: use the measured depth, w: other can blur
     float4 rowSpan;   // xy: the span in the main eye's v that the join's rows cover, z: undo a measured vignette,
                       // w: 1 if the join is on the main eye's right edge, -1 on its left
-    float4 cover;     // x: the main copy's alpha is coverage (picture 1, mask 0), y: the other copy's
+    float4 cover;     // x: the main copy's alpha is coverage (picture 1, mask 0), y: the other copy's,
+                      // zw: how many of the main and other copies' largest mip levels are left out
     float4 blur;      // x: blur the other eye at the join to match the main eye (BLUR)
 };
 Texture2D source : register(t0);
@@ -550,8 +573,9 @@ float Undo(float a, float2 uv) {
 }
 // A picture's colour at uv, and how much of that spot is picture rather than the runtime's black mask. With coverage
 // in the copy's alpha, the colour leaves the mask out; without it, every spot counts as picture.
-float4 Look(Texture2D tex, float2 uv, float lod, bool covered) {
-    const float4 s = tex.SampleLevel(linearSampler, uv, lod);
+// Mip levels are always those of the full size; the copy may leave out its largest (`skip`), and then has none sharper.
+float4 Look(Texture2D tex, float2 uv, float lod, bool covered, float skip) {
+    const float4 s = tex.SampleLevel(linearSampler, uv, max(lod - skip, 0));
     return covered ? float4(s.a > 1e-4 ? s.rgb / s.a : float3(0, 0, 0), s.a) : float4(s.rgb, 1);
 }
 // The picture continued past its edge, and into the runtime's black mask, as a blur that gets softer farther out.
@@ -559,7 +583,7 @@ float4 Look(Texture2D tex, float2 uv, float lod, bool covered) {
 // Past the edge it starts from the mirror image. The mask (with coverage) counts as missing: each blur level fills what
 // the sharper ones left open, as far as it has picture there. Everything fades from one level into the next: taking the
 // first level with enough picture instead drew a line at each change, like cracked glass.
-float4 Fill(Texture2D tex, float2 uv, float2 size, float lastMip, bool covered) {
+float4 Fill(Texture2D tex, float2 uv, float2 size, float lastMip, bool covered, float skip) {
     const float d = length(max(max(-uv, uv - 1), 0) * size);  // texels past the edge
     const float first = min(log2(1 + d * 0.4), min(lastMip, 7));
     float3 sum = 0;
@@ -567,10 +591,10 @@ float4 Fill(Texture2D tex, float2 uv, float2 size, float lastMip, bool covered) 
     for (float lod = first; lod <= lastMip && open > 0.004; lod += 1) {
         // Four taps, so the mip blocks don't show.
         const float2 h = 0.5 * exp2(lod) / size;
-        float4 c = tex.SampleLevel(mirrorSampler, uv + float2(-h.x, -h.y), lod);
-        c += tex.SampleLevel(mirrorSampler, uv + float2(h.x, -h.y), lod);
-        c += tex.SampleLevel(mirrorSampler, uv + float2(-h.x, h.y), lod);
-        c += tex.SampleLevel(mirrorSampler, uv + float2(h.x, h.y), lod);
+        float4 c = tex.SampleLevel(mirrorSampler, uv + float2(-h.x, -h.y), max(lod - skip, 0));
+        c += tex.SampleLevel(mirrorSampler, uv + float2(h.x, -h.y), max(lod - skip, 0));
+        c += tex.SampleLevel(mirrorSampler, uv + float2(-h.x, h.y), max(lod - skip, 0));
+        c += tex.SampleLevel(mirrorSampler, uv + float2(h.x, h.y), max(lod - skip, 0));
         c *= 0.25;
         if (!covered) c.a = 1;
         const float take = open * smoothstep(0.1, 0.5, c.a);  // less is mostly rounding, in 8 bits
@@ -660,14 +684,14 @@ float4 ps_main(VsOut i) : SV_Target {
     }
     const bool coverMain = cover.x > 0.5, coverOther = cover.y > 0.5;
     // A point in a picture's mask counts as outside that picture: the other eye or the fill takes it.
-    const float4 lookMain = inMain ? Look(source, uv * uvMax.xy, 0, coverMain) : float4(0, 0, 0, 0);
+    const float4 lookMain = inMain ? Look(source, uv * uvMax.xy, 0, coverMain, cover.z) : float4(0, 0, 0, 0);
     // A game may draw each eye's outer part blurred. Then the other eye is blurred as much at the join, back to sharp a
     // little past the main eye's edge, so something across the join doesn't show blurred beside sharp.
     float otherLod = 0;
     if (blur.x > 0.5 && seam.w > 0.5) {
         otherLod = seamDepth[BLUR] * (1 - smoothstep(0, 0.12, rim - inward));  // by how far past the main eye's edge
     }
-    const float4 lookOther = inOther ? Look(other, ouv * otherUv.xy, otherLod, coverOther) : float4(0, 0, 0, 0);
+    const float4 lookOther = inOther ? Look(other, ouv * otherUv.xy, otherLod, coverOther, cover.w) : float4(0, 0, 0, 0);
     const bool seesMain = inMain && lookMain.a > 0.5, seesOther = inOther && lookOther.a > 0.5;
 
     if (seesMain) {
@@ -681,7 +705,7 @@ float4 ps_main(VsOut i) : SV_Target {
             const float edge = min(edgeX, min(uv.y, 1 - uv.y));
             float keep = smoothstep(0, seam.x, edge);
             // The mask's edge can also run almost level, where the distance along the row says little.
-            if (coverMain) keep *= smoothstep(0.5, 0.95, Look(source, uv * uvMax.xy, 4, true).a);
+            if (coverMain) keep *= smoothstep(0.5, 0.95, Look(source, uv * uvMax.xy, 4, true, cover.z).a);
             // The runtime's mask (what the lens can't show) is black, and blending into it would show as a dark bar
             // along the join. Both eyes see the same scene here, so where the main eye is much darker than the other,
             // hand over to the other eye. The comparison uses a light blur: a heavy one lets a black mask pixel next to
@@ -694,8 +718,8 @@ float4 ps_main(VsOut i) : SV_Target {
             if ((near > 0 || keep < 1) && seam.w > 0.5) {
                 if (fill.y > 0 && !coverMain) c = SampleMainUnmasked(uv);  // no coverage: leave the mask out by hand
                 const float3 luma = float3(0.2126, 0.7152, 0.0722);
-                const float mainLight = dot(Look(source, uv * uvMax.xy, 1, coverMain).rgb, luma) * evenMain;
-                const float otherLight = dot(Look(other, ouv * otherUv.xy, 1, coverOther).rgb, luma) * evenOther;
+                const float mainLight = dot(Look(source, uv * uvMax.xy, 1, coverMain, cover.z).rgb, luma) * evenMain;
+                const float otherLight = dot(Look(other, ouv * otherUv.xy, 1, coverOther, cover.w).rgb, luma) * evenOther;
                 const float ratio = saturate(mainLight / max(otherLight, 0.02));
                 // No per-pixel brightening: measured on Blade & Sorcery, the main eye doesn't darken toward its edge
                 // (main/other 0.96 to 1.01 right up to it), and brightening by a per-pixel ratio only ever goes one
@@ -706,8 +730,8 @@ float4 ps_main(VsOut i) : SV_Target {
                 // join's depth for this row), blending would draw it twice. Keep the main eye there instead, unless
                 // it's too dark to use.
                 if (keep < 1) {
-                    const float3 m = Look(source, uv * uvMax.xy, 2, coverMain).rgb * evenMain * glow;
-                    const float3 o = Look(other, ouv * otherUv.xy, 2, coverOther).rgb * evenOther * tint;
+                    const float3 m = Look(source, uv * uvMax.xy, 2, coverMain, cover.z).rgb * evenMain * glow;
+                    const float3 o = Look(other, ouv * otherUv.xy, 2, coverOther, cover.w).rgb * evenOther * tint;
                     const float differ = dot(abs(m - o), float3(1, 1, 1)) / (dot(m + o, float3(1, 1, 1)) + 0.06);
                     keep = max(keep, smoothstep(0.2, 0.45, differ) * smoothstep(0.5, 0.8, lerp(1, ratio, near)));
                 }
@@ -723,9 +747,9 @@ float4 ps_main(VsOut i) : SV_Target {
 
     // Past both pictures, or in their masks: fill from both, mostly from whichever is closer, so there's no line where
     // the fill meets either picture or between the two.
-    const float4 fromMain = mainAhead ? Fill(source, uv, fill.yz, fill.w, coverMain) * float4(undoMain.xxx, 1) : float4(0, 0, 0, 1e6);
+    const float4 fromMain = mainAhead ? Fill(source, uv, fill.yz, fill.w, coverMain, cover.z) * float4(undoMain.xxx, 1) : float4(0, 0, 0, 1e6);
     if (!(otherAhead && seam.w > 0.5)) return float4(fromMain.rgb, 1);
-    const float4 fromOther = Fill(other, ouv, otherUv.zw, baseline.w, coverOther) * float4(undoOther * tint, 1);
+    const float4 fromOther = Fill(other, ouv, otherUv.zw, baseline.w, coverOther, cover.w) * float4(undoOther * tint, 1);
     if (!mainAhead) return float4(fromOther.rgb, 1);
     const float apart = fromMain.w + fromOther.w;
     return float4(lerp(fromOther.rgb, fromMain.rgb, apart > 1e-3 ? fromOther.w / apart : 0.5), 1);
@@ -738,8 +762,8 @@ float4 ps_main(VsOut i) : SV_Target {
         // it at once; per row it mostly can.
         static const char kSeamShader[] = R"(
 cbuffer Seam : register(b0) {
-    float4 r0;        // the other eye from the main eye
-    float4 r1;
+    float4 r0;        // the other eye from the main eye; w: how many of the main copy's largest mip levels are left out
+    float4 r1;        // w: the other copy's
     float4 r2;
     float4 mainTan;
     float4 otherTan;
@@ -793,9 +817,11 @@ float2 FromEdge(float e, float v) {
     e += EdgeAt(v);
     return float2(mainUv.z > 0.5 ? 1 - e : e, v);
 }
+// The two pictures at a mip level of their full size. A copy may leave out its largest level, and then has none sharper.
+float4 MainAt(float2 uv, float lod) { return mainTex.SampleLevel(linearSampler, uv * mainUv.xy, max(lod - r0.w, 0)); }
+float4 OtherAt(float2 uv, float lod) { return otherTex.SampleLevel(linearSampler, uv * otherUv.xy, max(lod - r1.w, 0)); }
 // A picture's colour with the mask left out, and how much of that spot is picture.
-float4 Seen(Texture2D tex, float2 uv, float lod, bool covered) {
-    const float4 s = tex.SampleLevel(linearSampler, uv, lod);
+float4 Seen(float4 s, bool covered) {
     return covered ? float4(s.a > 1e-4 ? s.rgb / s.a : float3(0, 0, 0), s.a) : float4(s.rgb, 1);
 }
 groupshared float cost[CANDIDATES];
@@ -824,8 +850,8 @@ void cs_rows(uint id : SV_GroupIndex, uint3 group : SV_GroupID) {
             const float2 t = d.xy / -d.z;
             const float2 ouv = float2((t.x - otherTan.x) / (otherTan.y - otherTan.x), (otherTan.z - t.y) / (otherTan.z - otherTan.w));
             if (any(ouv < 0) || any(ouv > 1) || any(uv < 0) || any(uv > 1)) continue;
-            const float4 sa = mainTex.SampleLevel(linearSampler, uv * mainUv.xy, ctl.y);
-            const float4 sb = otherTex.SampleLevel(linearSampler, ouv * otherUv.xy, ctl.y);
+            const float4 sa = MainAt(uv, ctl.y);
+            const float4 sb = OtherAt(ouv, ctl.y);
             float3 a = sa.rgb, b = sb.rgb;
             // The runtime's lens mask is pure black; it says nothing about depth, and nor does its blurred edge. Where
             // the copy knows the mask, that's left out, and dark parts of the picture count. Otherwise all that's
@@ -941,12 +967,12 @@ void cs_vignette(uint t : SV_GroupIndex) {
         const float2 tn = d.xy / -d.z;
         const float2 ouv = float2((tn.x - otherTan.x) / (otherTan.y - otherTan.x), (otherTan.z - tn.y) / (otherTan.z - otherTan.w));
         if (any(ouv < 0.04) || any(ouv > 0.96)) continue;
-        const float4 ms = Seen(mainTex, uv * mainUv.xy, vig.x, opts.y > 0.5), os = Seen(otherTex, ouv * otherUv.xy, vig.x, opts.z > 0.5);
+        const float4 ms = Seen(MainAt(uv, vig.x), opts.y > 0.5), os = Seen(OtherAt(ouv, vig.x), opts.z > 0.5);
         if (min(ms.a, os.a) < 0.5) continue;
         const float m = Luma(ms.rgb), o = Luma(os.rgb);
         // Near the black mask a heavy blur is pulled down; a lighter look tells.
-        const float m2 = Luma(mainTex.SampleLevel(linearSampler, uv * mainUv.xy, 2).rgb);
-        const float o2 = Luma(otherTex.SampleLevel(linearSampler, ouv * otherUv.xy, 2).rgb);
+        const float m2 = Luma(MainAt(uv, 2).rgb);
+        const float o2 = Luma(OtherAt(ouv, 2).rgb);
         if (min(min(m, o), min(m2, o2)) < 0.004) continue;
         const float2 dm = (uv - 0.5) * 2, dO = (ouv - 0.5) * 2;
         pointLog[i] = log(m / o);
@@ -997,11 +1023,11 @@ void cs_vignette(uint t : SV_GroupIndex) {
         const float2 ouv = float2((tn.x - otherTan.x) / (otherTan.y - otherTan.x), (otherTan.z - tn.y) / (otherTan.z - otherTan.w));
         if (any(ouv < 0.02) || any(ouv > 0.98)) continue;
         const float2 dm = (uv - 0.5) * 2, dO = (ouv - 0.5) * 2;
-        const float4 os = Seen(otherTex, ouv * otherUv.xy, 3, opts.z > 0.5);
+        const float4 os = Seen(OtherAt(ouv, 3), opts.z > 0.5);
         if (os.a < 0.5) continue;
-        const float m = Luma(Seen(mainTex, uv * mainUv.xy, 3, opts.y > 0.5).rgb) * exp(applied * dot(dm, dm));
+        const float m = Luma(Seen(MainAt(uv, 3), opts.y > 0.5).rgb) * exp(applied * dot(dm, dm));
         const float o = Luma(os.rgb) * exp(applied * dot(dO, dO));
-        const float4 near = mainTex.SampleLevel(linearSampler, uv * mainUv.xy, 1);
+        const float4 near = MainAt(uv, 1);
         const float m1 = Luma(near.rgb);
         if (opts.y > 0.5 && near.a < 0.5) {  // left out of the picture (its dark rim, or the mask)
             profileLog[i] = 2e9;
@@ -1067,14 +1093,14 @@ void cs_blur(uint t : SV_GroupIndex) {
         const float2 tn = d.xy / -d.z;
         const float2 ouv = float2((tn.x - otherTan.x) / (otherTan.y - otherTan.x), (otherTan.z - tn.y) / (otherTan.z - otherTan.w));
         if (all(ouv > 0.02) && all(ouv < 0.98)) {
-            const float m0 = Luma(mainTex.SampleLevel(linearSampler, uv * mainUv.xy, 0).rgb);
-            const float m3 = Luma(mainTex.SampleLevel(linearSampler, uv * mainUv.xy, 3).rgb);
-            const float o3 = Luma(otherTex.SampleLevel(linearSampler, ouv * otherUv.xy, 3).rgb);
+            const float m0 = Luma(MainAt(uv, 0).rgb);
+            const float m3 = Luma(MainAt(uv, 3).rgb);
+            const float o3 = Luma(OtherAt(ouv, 3).rgb);
             if (min(min(m0, m3), o3) >= 0.004) {  // not the black mask
                 // Fine detail: the picture against a heavy blur of it, relative to its brightness.
                 blurMain[t] = abs(m0 - m3) / m3;
                 for (int l = 0; l < LEVELS; ++l) {
-                    const float o = Luma(otherTex.SampleLevel(linearSampler, ouv * otherUv.xy, 0.25 * l).rgb);
+                    const float o = Luma(OtherAt(ouv, 0.25 * l).rgb);
                     blurOther[t * LEVELS + l] = abs(o - o3) / o3;
                 }
             }
@@ -1129,7 +1155,7 @@ void cs_tint(uint row : SV_GroupIndex) {
             const float2 tn = d.xy / -d.z;
             const float2 ouv = float2((tn.x - otherTan.x) / (otherTan.y - otherTan.x), (otherTan.z - tn.y) / (otherTan.z - otherTan.w));
             if (any(ouv < 0.02) || any(ouv > 0.98)) continue;
-            const float4 m = mainTex.SampleLevel(linearSampler, uv * mainUv.xy, 3), o = otherTex.SampleLevel(linearSampler, ouv * otherUv.xy, 3);
+            const float4 m = MainAt(uv, 3), o = OtherAt(ouv, 3);
             if (opts.y > 0.5 ? m.a < 0.98 : Luma(m.rgb) < 0.004) continue;
             if (opts.z > 0.5 ? o.a < 0.98 : Luma(o.rgb) < 0.004) continue;
             sumMain += m.rgb * UndoAt(a, uv);
@@ -1177,7 +1203,7 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
             const float2 tn = d.xy / -d.z;
             const float2 ouv = float2((tn.x - otherTan.x) / (otherTan.y - otherTan.x), (otherTan.z - tn.y) / (otherTan.z - otherTan.w));
             if (any(ouv < 0.02) || any(ouv > 0.98)) continue;
-            const float4 m = mainTex.SampleLevel(linearSampler, uv * mainUv.xy, 3), o = otherTex.SampleLevel(linearSampler, ouv * otherUv.xy, 3);
+            const float4 m = MainAt(uv, 3), o = OtherAt(ouv, 3);
             if (opts.y > 0.5 ? m.a < 0.98 : Luma(m.rgb) < 0.004) continue;
             if (opts.z > 0.5 ? o.a < 0.98 : Luma(o.rgb) < 0.004) continue;
             sumMain += m.rgb * UndoAt(a, uv);
@@ -1268,8 +1294,9 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
             otherCopy_.ForgetMask();
         }
         lastMainFov_ = main.fov;
+        const bool half = HalfIsEnough(main, output, width, height);
         // Blurring and the seam search need mip chains, so both pictures are copied with mips then.
-        if ((fillEdges || second) && mainCopy_.Prepare(ctx, main.srv, main.uMax, main.vMax, main.lens)) {
+        if ((fillEdges || second) && mainCopy_.Prepare(ctx, main.srv, main.uMax, main.vMax, main.lens, half)) {
             main.srv = mainCopy_.srv();  // the copy holds just the used area, so it's sampled whole
             main.uMax = main.vMax = 1.0f;
             c.fill[0] = fillEdges ? 1.0f : 0.0f;
@@ -1277,6 +1304,7 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
             c.fill[2] = static_cast<float>(mainCopy_.height());
             c.fill[3] = static_cast<float>(mainCopy_.levels() - 1);
             c.cover[0] = mainCopy_.coverage() ? 1.0f : 0.0f;
+            c.cover[2] = static_cast<float>(mainCopy_.skip());
             allCopied = true;
         } else {
             mainCopy_.ForgetSources();
@@ -1284,7 +1312,7 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
         ID3D11ShaderResourceView* otherSrv = nullptr;
         if (second && second->srv) {
             Eye o = *second;
-            if (otherCopy_.Prepare(ctx, o.srv, o.uMax, o.vMax, o.lens)) {
+            if (otherCopy_.Prepare(ctx, o.srv, o.uMax, o.vMax, o.lens, half)) {
                 o.srv = otherCopy_.srv();
                 o.uMax = o.vMax = 1.0f;
                 c.otherUv[2] = static_cast<float>(otherCopy_.width());
@@ -1292,6 +1320,7 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
                 c.baseline[3] = static_cast<float>(otherCopy_.levels() - 1);
                 c.seam[3] = 1.0f;
                 c.cover[1] = otherCopy_.coverage() ? 1.0f : 0.0f;
+                c.cover[3] = static_cast<float>(otherCopy_.skip());
             } else {
                 allCopied = false;
             }
@@ -1351,6 +1380,8 @@ void cs_glow(uint3 id : SV_DispatchThreadID) {
         if (!allCopied && sourcesRead) sourcesRead();
     }
 
+    // Whether the last pictures were copied at half their size. For tests only.
+    bool CopiedAtHalf() const { return mainCopy_.srv() && mainCopy_.skip() == 1; }
     // The inverse depth (1/m) the join is currently drawn at (the median over its rows), read back from the GPU. For
     // tests only: it waits.
     // Each row's inverse depth as drawn, and how clear this frame's answer for it was (0: none). For tests only: it waits.
@@ -1405,6 +1436,20 @@ private:
     }
 
 private:
+    // Whether the main eye's picture has at least two texels for every pixel it's drawn at, each way. It takes a little less
+    // to go back to the full size, so that a size right at the limit doesn't switch back and forth.
+    bool HalfIsEnough(const Eye& main, const TanFov& output, UINT width, UINT height) {
+        Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        if (main.srv) main.srv->GetResource(&resource);
+        if (!resource || FAILED(resource.As(&texture)) || width == 0 || height == 0) return false;
+        D3D11_TEXTURE2D_DESC d{};
+        texture->GetDesc(&d);
+        const float across = d.Width * main.uMax / (main.fov.right - main.fov.left) * (output.right - output.left) / width;
+        const float down = d.Height * main.vMax / (main.fov.up - main.fov.down) * (output.up - output.down) / height;
+        half_ = std::min(across, down) >= (half_ ? 1.9f : 2.0f);
+        return half_;
+    }
     static void SetTan(float out[4], const TanFov& f) {
         out[0] = f.left;
         out[1] = f.right;
@@ -1417,6 +1462,8 @@ private:
         SeamConstants s{};
         for (int r = 0; r < 3; ++r)
             for (int k = 0; k < 3; ++k) s.rows[r][k] = second.fromMain.m[r][k];
+        s.rows[0][3] = main.srv == mainCopy_.srv() ? static_cast<float>(mainCopy_.skip()) : 0.0f;
+        s.rows[1][3] = other.srv == otherCopy_.srv() ? static_cast<float>(otherCopy_.skip()) : 0.0f;
         SetTan(s.mainTan, main.fov);
         SetTan(s.otherTan, other.fov);
         s.mainUv[0] = main.uMax;
@@ -1527,6 +1574,7 @@ private:
     MipCopy otherCopy_;
     bool seamFresh_ = true;
     bool lastAlignSeam_ = true;
+    bool half_ = false;  // the copies are made at half size
     TanFov lastMainFov_{};
 };
 

@@ -928,8 +928,16 @@ private:
         return lastLayerFrameMs_ != 0 && GetTickCount64() - lastLayerFrameMs_ < kLayerFreshMs;
     }
 
+    // Windows takes the device away when the graphics driver restarts or is updated; then everything is made anew, as for
+    // another graphics card. If that fails (the driver may still be starting), the next try is half a second later.
     bool EnsureDevice(const LUID& luid) {
-        if (device_ && luid.LowPart == luid_.LowPart && luid.HighPart == luid_.HighPart) return true;
+        const bool same = luid.LowPart == luid_.LowPart && luid.HighPart == luid_.HighPart;
+        if (deviceReady_ && same && device_->GetDeviceRemovedReason() == S_OK) return true;
+        const uint64_t now = GetTickCount64();
+        if (!deviceReady_ && same && now - deviceTriedMs_ < 500) return false;
+        deviceTriedMs_ = now;
+        deviceReady_ = false;
+        luid_ = luid;
         steamvr_.DropMirror();  // its textures belong to the old device
         rtvSrgb_.Reset();
         rtvRaw_.Reset();
@@ -956,7 +964,7 @@ private:
         rtssGuard_.Tick();
         factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
         if (!reader_.Init(device_.Get(), adapter.Get()) || !renderer_.Init(device_.Get())) return false;
-        luid_ = luid;
+        deviceReady_ = true;
         needResize_ = true;
         cleared_ = false;
         return true;
@@ -993,7 +1001,7 @@ private:
     // the whole screen would only swallow clicks.
     void ShowNothing() {
         SetSource(Source::None);
-        if (fullscreen_ && !device_) {
+        if (fullscreen_ && !deviceReady_) {
             ComPtr<IDXGIFactory1> factory;
             ComPtr<IDXGIAdapter1> adapter;
             DXGI_ADAPTER_DESC1 desc{};
@@ -1001,7 +1009,7 @@ private:
                 EnsureDevice(desc.AdapterLuid);
         }
         // No alpha either: that's what OBS's Game Capture goes by, with "Allow Transparency" on.
-        if (!cleared_ && device_ && swapChain_ && EnsureTarget()) {
+        if (!cleared_ && deviceReady_ && EnsureTarget()) {
             const float nothing[4] = {};
             context_->ClearRenderTargetView(rtvRaw_.Get(), nothing);
             swapChain_->Present(1, 0);
@@ -1388,7 +1396,9 @@ private:
     bool aside_ = false;  // out of sight, which is what minimizing does here
     RECT normal_{};       // where it was before that
     UINT width_ = 0, height_ = 0;
-    LUID luid_{};
+    LUID luid_{};                 // the graphics card the device is on, or was last tried on
+    bool deviceReady_ = false;    // the device and everything made with it are there
+    uint64_t deviceTriedMs_ = 0;  // when making them was last tried
     int64_t lastDisplayTime_ = 0;
     LONG64 lastLayerSeq_ = 0;
     uint64_t lastLayerFrameMs_ = 0;

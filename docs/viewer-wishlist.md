@@ -270,7 +270,38 @@ What could be saved without changing the picture:
 3. **Copy only the strip of the other eye that's shown.** Could save the most, but the mask, darkening and join
    measurements use more of that picture than is shown. Needs its own investigation.
 
+4. **Copies at half size when the picture is drawn at half its size or smaller. Built (2026-12-24).** At 4608x4896 per eye
+   and a 1080p output there are more than two texels for every pixel, so the full-size copy was mostly skipped over. `MipCopy`
+   now leaves out its largest level then (`HalfIsEnough`). Measured on a RTX 5090 at 4608x4896: the viewer's memory 817 MB
+   instead of 996, its drawing 0.33 ms instead of 0.41. The picture gets better too: on saved frames of Into the Radius 2,
+   against a drawing 4 times finer, the error fell from 1.9-2.5 to 1.2-1.8 of 255, and pixels more than 16 off from
+   0.5-0.75% to 0.13-0.27%. That was shimmer in leaves and gravel. Below that limit (an Index's 2740x2740, or 3072x3264,
+   at 1080p) nothing changes.
+
 Not worth doing: capturing at a lower size. That does change the picture.
+
+### What the viewer costs the game (measured 2026-12-24)
+
+A fake game that keeps the RTX 5090 full, 11 ms a frame at 4608x4896 per eye, sent through the real layer. What each setup adds
+to the game's frame:
+
+| Setup | Added |
+| --- | --- |
+| Only the layer's copies, no drawing | 0.1 ms |
+| The viewer at 60 pictures a second | 1.0 to 1.5 ms |
+| The same, drawing nothing but still showing a picture | 0.8 ms |
+| The same, drawing but never calling `Present` | 0.3 ms |
+| 60, minimized | 0.2 ms less than shown |
+| 30 pictures a second | 0.5 ms |
+
+So most of it is Windows putting a new picture on the screen, which any window that changes 60 times a second costs. The
+half-size copies made no difference here that could be told from the noise. Tried and left out:
+
+- **Low graphics priority** (`SetGPUThreadPriority(-7)`) halves the cost, but only because the viewer then gets to draw 15 to 25
+  pictures a second instead of about 55. High priority costs the game more.
+- **Three buffers instead of two:** no difference.
+- **Copying only the frames that will be drawn** (two of three at 90 Hz with the limit at 60): could save 0.03 ms of the 0.1.
+  Not worth a new protocol version.
 
 ## 9. Frame rate limit (built 2026-12-23)
 
